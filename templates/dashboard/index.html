@@ -27,7 +27,7 @@
     }
  
     .container {
-        max-width: 1280px;
+        max-width: min(1600px, 100%);
         width: 100%;
         margin: 0 auto;
     }
@@ -934,8 +934,8 @@
                         <div class="metric-icon bg-revenue"><i class="fas fa-money-bill-wave"></i></div>
                     </div>
                     <div>
-                        <div class="metric-value">${{ "%.0f"|format(ingresos_brutos) }}</div>
-                        <p class="metric-note">Pagos detectados en logs durante el periodo.</p>
+                        <div class="metric-value">${{ "{:,.0f}".format(ingresos_brutos) }}</div>
+                        <p class="metric-note">{{ pagos_total }} cobro{{ 's' if pagos_total != 1 }} en el periodo · a precio de lista.</p>
                     </div>
                 </div>
             </div>
@@ -946,8 +946,8 @@
                         <div class="metric-icon bg-mrr"><i class="fas fa-chart-line"></i></div>
                     </div>
                     <div>
-                        <div class="metric-value">${{ "%.0f"|format(mrr_total) }}</div>
-                        <p class="metric-note">Mensuales activos + anuales prorrateados.</p>
+                        <div class="metric-value">${{ "{:,.0f}".format(mrr_total) }}</div>
+                        <p class="metric-note">Stripe ${{ "{:,.0f}".format(mrr_stripe) }} · manual ${{ "{:,.0f}".format(mrr_manual) }}</p>
                     </div>
                 </div>
             </div>
@@ -959,7 +959,7 @@
                     </div>
                     <div>
                         <div class="metric-value">+{{ nuevos_pro }}</div>
-                        <p class="metric-note">Activaciones unicas detectadas en logs.</p>
+                        <p class="metric-note">Primer pago. {{ reactivaciones }} {{ 'reactivación' if reactivaciones == 1 else 'reactivaciones' }} · {{ renovaciones }} {{ 'renovación' if renovaciones == 1 else 'renovaciones' }}.</p>
                     </div>
                 </div>
             </div>
@@ -971,44 +971,51 @@
                     </div>
                     <div>
                         <div class="metric-value">-{{ churn_total }}</div>
-                        <p class="metric-note">Cancelaciones marcadas en usuarios.</p>
+                        <p class="metric-note">Suscripciones canceladas en Stripe durante el periodo.</p>
                     </div>
                 </div>
             </div>
         </div>
  
-        <!-- METRICAS SECUNDARIAS -->
-        <div class="row g-3">
-            <div class="col-6 col-lg-3">
+        <!-- METRICAS SECUNDARIAS (foto de hoy, no dependen del filtro) -->
+        <div class="row g-3 row-cols-2 row-cols-md-3 row-cols-xl-5">
+            <div class="col">
                 <div class="metric-card">
                     <div class="metric-label">Clientes totales</div>
                     <div class="metric-value">{{ total_usuarios }}</div>
-                    <p class="metric-note">Solo clientes del cotizador, sin admins ni otros módulos.</p>
+                    <p class="metric-note">Cuentas del cotizador, sin admins ni Nails.</p>
                 </div>
             </div>
-            <div class="col-6 col-lg-3">
+            <div class="col">
                 <div class="metric-card">
-                    <div class="metric-label">Activos</div>
+                    <div class="metric-label">Con acceso hoy</div>
                     <div class="metric-value">{{ activos }}</div>
-                    <p class="metric-note">Con fecha vigente y estado no cancelado.</p>
+                    <p class="metric-note">{{ planes_dict.mensual + planes_dict.anual }} pagando · {{ planes_dict.cortesia }} cortesía · {{ planes_dict.trial }} prueba{% if planes_dict.otros %} · {{ planes_dict.otros }} otros{% endif %}</p>
                 </div>
             </div>
-            <div class="col-6 col-lg-3">
+            <div class="col">
                 <div class="metric-card">
-                    <div class="metric-label">Vencidos</div>
+                    <div class="metric-label">Sin acceso</div>
                     <div class="metric-value">{{ vencidos }}</div>
-                    <p class="metric-note">Sin vigencia, cancelados o con pago fallido.</p>
+                    <p class="metric-note">Prueba terminada, vencidos, cancelados o con pago fallido.</p>
                 </div>
             </div>
-            <div class="col-6 col-lg-3">
+            <div class="col">
                 <div class="metric-card">
-                    <div class="metric-label">Vencen en 7 dias</div>
-                    <div class="metric-value">{{ proximos_a_vencer }}</div>
-                    <p class="metric-note">Riesgo inmediato de churn.</p>
+                    <div class="metric-label">Vencen en 7 días</div>
+                    <div class="metric-value {{ 'text-warning' if proximos_a_vencer }}">{{ proximos_a_vencer }}</div>
+                    <p class="metric-note">{{ vencen_7d_pago }} de pago. Si tienen Stripe se renuevan solos.</p>
+                </div>
+            </div>
+            <div class="col">
+                <div class="metric-card">
+                    <div class="metric-label">Pagos fallidos · 30 días</div>
+                    <div class="metric-value {{ 'text-danger' if pagos_fallidos_30d }}">{{ pagos_fallidos_30d }}</div>
+                    <p class="metric-note">Clientes con cobro rechazado que siguen sin acceso.</p>
                 </div>
             </div>
         </div>
- 
+
         <!-- TABLA SUSCRIPCIONES Y DESGLOSE -->
         <div class="row g-3">
             <div class="col-12 col-xl-8">
@@ -1016,7 +1023,7 @@
                     <div class="d-flex justify-content-between align-items-start gap-3 mb-3">
                         <div>
                             <h5 class="panel-title">Suscripciones que explican la cifra</h5>
-                            <p class="panel-subtitle">Esta tabla sale de usuarios activos por plan. Es la misma fuente que la distribucion de suscripciones.</p>
+                            <p class="panel-subtitle">Suscripciones de pago vigentes hoy, ordenadas por vencimiento. "Manual" = sin suscripción de Stripe vinculada.</p>
                         </div>
                     </div>
                     <div class="table-responsive">
@@ -1025,10 +1032,11 @@
                                 <tr>
                                     <th>Cliente</th>
                                     <th>Plan</th>
-                                    <th>Suscrito</th>
+                                    <th>Origen</th>
+                                    <th>Cliente desde</th>
+                                    <th>Último pago</th>
                                     <th>Vence</th>
-                                    <th class="text-end">Cobro</th>
-                                    <th class="text-end">Monto</th>
+                                    <th class="text-end">Aporte MRR</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -1038,18 +1046,30 @@
                                         <div class="identity-main">{{ usuario.company_name or usuario.username }}</div>
                                         <div class="identity-sub">{{ usuario.email }}</div>
                                     </td>
-                                    <td data-label="Plan"><span class="badge text-bg-light border">{{ usuario.plan_type|title }}</span></td>
-                                    <td data-label="Suscrito">
+                                    <td data-label="Plan"><span class="badge text-bg-light border">{{ usuario.plan_type|title }} · ${{ "{:,.0f}".format(usuario.cobro_plan) }}</span></td>
+                                    <td data-label="Origen">
+                                        {% if usuario.origen == 'Stripe' %}
+                                        <span class="badge rounded-pill text-bg-primary bg-opacity-75"><i class="fab fa-stripe-s me-1"></i>Stripe</span>
+                                        {% else %}
+                                        <span class="badge rounded-pill text-bg-secondary bg-opacity-50" title="Sin suscripción de Stripe: no se cobra sola">Manual</span>
+                                        {% endif %}
+                                    </td>
+                                    <td data-label="Cliente desde">
                                         {{ usuario.fecha_suscripcion_real.strftime('%d/%m/%Y') if usuario.fecha_suscripcion_real else 'Sin fecha' }}
                                     </td>
-                                    <td data-label="Vence">
-                                        {{ usuario.subscription_end.strftime('%d/%m/%Y') if usuario.subscription_end else 'Sin fecha' }}
+                                    <td data-label="Último pago">
+                                        {{ usuario.ultimo_pago.strftime('%d/%m/%Y') if usuario.ultimo_pago else '—' }}
                                     </td>
-                                    <td data-label="Cobro" class="text-end">${{ "%.0f"|format(usuario.cobro_plan) }}</td>
-                                    <td data-label="Monto" class="text-end fw-bold">${{ "%.0f"|format(usuario.aporte_mensual) }}/mes</td>
+                                    <td data-label="Vence">
+                                        {{ usuario.vence_local.strftime('%d/%m/%Y') if usuario.vence_local else 'Sin fecha' }}
+                                        {% if usuario.dias_restantes is not none and usuario.dias_restantes <= 7 %}
+                                        <span class="badge text-bg-warning ms-1">{{ usuario.dias_restantes }}d</span>
+                                        {% endif %}
+                                    </td>
+                                    <td data-label="Aporte MRR" class="text-end fw-bold">${{ "{:,.0f}".format(usuario.aporte_mensual) }}/mes</td>
                                 </tr>
                                 {% else %}
-                                <tr><td colspan="6"><div class="empty-state">No hay suscripciones activas de pago.</div></td></tr>
+                                <tr><td colspan="7"><div class="empty-state">No hay suscripciones activas de pago.</div></td></tr>
                                 {% endfor %}
                             </tbody>
                         </table>
@@ -1081,7 +1101,21 @@
                             <strong>Total mensual esperado</strong>
                             <div class="source-kicker">Mensual + anual prorrateado</div>
                         </div>
-                        <div class="source-value">${{ "%.0f"|format(mrr_total) }}</div>
+                        <div class="source-value">${{ "{:,.0f}".format(mrr_total) }}</div>
+                    </div>
+                    <div class="source-row">
+                        <div>
+                            <strong>Cobro automático (Stripe)</strong>
+                            <div class="source-kicker">Se renueva solo</div>
+                        </div>
+                        <div class="source-value text-success">${{ "{:,.0f}".format(mrr_stripe) }}</div>
+                    </div>
+                    <div class="source-row">
+                        <div>
+                            <strong>Asignado manualmente</strong>
+                            <div class="source-kicker">{{ pago_manual }} cuenta{{ 's' if pago_manual != 1 }} sin Stripe: confirma que sí pagan</div>
+                        </div>
+                        <div class="source-value text-warning">${{ "{:,.0f}".format(mrr_manual) }}</div>
                     </div>
                 </div>
             </div>
@@ -1091,8 +1125,8 @@
         <div class="row g-3">
             <div class="col-12 col-lg-7">
                 <div class="panel-card h-100">
-                    <h5 class="panel-title">Registro de usuarios por mes</h5>
-                    <p class="panel-subtitle">Ultimos 12 meses para comparar si los registros van subiendo.</p>
+                    <h5 class="panel-title">Registros e ingresos por mes</h5>
+                    <p class="panel-subtitle">Últimos 12 meses (hora de Monterrey). Barras: cuentas nuevas · línea: ingresos cobrados.</p>
                     <div class="chart-box"><canvas id="chartCrecimiento"></canvas></div>
                 </div>
             </div>
@@ -1124,11 +1158,27 @@
                     </div>
                     <div class="source-row">
                         <div>
-                            <strong>Free / Trial</strong>
-                            <div class="source-kicker">Activos, pero sin ingreso mensual</div>
+                            <strong>Cortesía</strong>
+                            <div class="source-kicker">Acceso regalado, sin ingreso</div>
                         </div>
-                        <div class="source-value">{{ planes_dict.free }}</div>
+                        <div class="source-value">{{ planes_dict.cortesia }}</div>
                     </div>
+                    <div class="source-row">
+                        <div>
+                            <strong>En prueba</strong>
+                            <div class="source-kicker">Trial vigente, posible conversión</div>
+                        </div>
+                        <div class="source-value">{{ planes_dict.trial }}</div>
+                    </div>
+                    {% if planes_dict.otros %}
+                    <div class="source-row">
+                        <div>
+                            <strong>Otros con acceso</strong>
+                            <div class="source-kicker">Plan free con fecha vigente</div>
+                        </div>
+                        <div class="source-value">{{ planes_dict.otros }}</div>
+                    </div>
+                    {% endif %}
                     {% if total_planes_pago == 0 %}
                     <div class="empty-state">Todavia no hay suscripciones de pago activas.</div>
                     {% endif %}
@@ -1136,62 +1186,63 @@
             </div>
         </div>
  
-        <!-- TABLA COMPARATIVA DE REGISTROS -->
+        <!-- COMPARATIVA MENSUAL -->
         <div class="panel-card">
-            <h5 class="panel-title">Comparativa mensual de registros</h5>
-            <p class="panel-subtitle">Total de cuentas creadas cada mes y variacion contra el mes anterior.</p>
+            <h5 class="panel-title">Mes a mes</h5>
+            <p class="panel-subtitle">Registros, cobros, bajas y uso de los últimos 12 meses. El mes en curso va arriba.</p>
             <div class="table-responsive mt-2">
                 <table class="table dashboard-table">
                     <thead>
                         <tr>
                             <th>Mes</th>
                             <th class="text-center">Registros</th>
-                            <th class="text-end">Cambio</th>
-                            <th class="text-end">Crecimiento</th>
+                            <th class="text-center">vs mes ant.</th>
+                            <th class="text-center">Nuevos PRO</th>
+                            <th class="text-center">Reactiv.</th>
+                            <th class="text-center">Renov.</th>
+                            <th class="text-center">Bajas</th>
+                            <th class="text-end">Ingresos</th>
+                            <th class="text-end">Cotizaciones</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {% for mes in comparativa_registros %}
-                        <tr>
+                        {% for mes in comparativa_registros|reverse %}
+                        <tr {% if mes.es_actual %}class="table-active"{% endif %}>
                             <td data-label="Mes">
-                                <div class="identity-main">{{ mes.mes }}</div>
+                                <div class="identity-main">{{ mes.mes }}{% if mes.es_actual %} <span class="badge text-bg-light border ms-1">en curso</span>{% endif %}</div>
                             </td>
-                            <td data-label="Registros" class="text-center fw-bold">{{ mes.total }}</td>
-                            <td data-label="Cambio" class="text-end">
-                                {% if mes.diferencia is none %}
-                                <span class="text-muted">Base</span>
+                            <td data-label="Registros" class="text-center fw-bold">{{ mes.registros }}</td>
+                            <td data-label="vs mes ant." class="text-center">
+                                {% if mes.porcentaje is none %}
+                                <span class="text-muted">—</span>
                                 {% elif mes.diferencia > 0 %}
-                                <span class="text-success fw-bold">+{{ mes.diferencia }}</span>
+                                <span class="text-success fw-bold">+{{ mes.diferencia }}</span> <span class="text-muted small">({{ mes.porcentaje }}%)</span>
                                 {% elif mes.diferencia < 0 %}
-                                <span class="text-danger fw-bold">{{ mes.diferencia }}</span>
+                                <span class="text-danger fw-bold">{{ mes.diferencia }}</span> <span class="text-muted small">({{ mes.porcentaje }}%)</span>
                                 {% else %}
                                 <span class="text-muted">0</span>
                                 {% endif %}
                             </td>
-                            <td data-label="Crecimiento" class="text-end">
-                                {% if mes.porcentaje is none %}
-                                <span class="text-muted">Base</span>
-                                {% elif mes.porcentaje > 0 %}
-                                <span class="text-success fw-bold">+{{ mes.porcentaje }}%</span>
-                                {% elif mes.porcentaje < 0 %}
-                                <span class="text-danger fw-bold">{{ mes.porcentaje }}%</span>
-                                {% else %}
-                                <span class="text-muted">0%</span>
-                                {% endif %}
-                            </td>
+                            <td data-label="Nuevos PRO" class="text-center">{% if mes.nuevos_pro %}<span class="fw-bold text-success">+{{ mes.nuevos_pro }}</span>{% else %}<span class="text-muted">0</span>{% endif %}</td>
+                            <td data-label="Reactiv." class="text-center">{{ mes.reactivaciones or '·' }}</td>
+                            <td data-label="Renov." class="text-center">{{ mes.renovaciones or '·' }}</td>
+                            <td data-label="Bajas" class="text-center">{% if mes.bajas %}<span class="fw-bold text-danger">-{{ mes.bajas }}</span>{% else %}<span class="text-muted">0</span>{% endif %}</td>
+                            <td data-label="Ingresos" class="text-end fw-bold">{{ ('$' ~ "{:,.0f}".format(mes.ingresos)) if mes.ingresos else '—' }}</td>
+                            <td data-label="Cotizaciones" class="text-end">{{ mes.cotizaciones }}</td>
                         </tr>
                         {% endfor %}
                     </tbody>
                 </table>
             </div>
+            <p class="small text-muted mb-0 mt-2"><i class="fas fa-circle-info me-1"></i>Los cobros se reconstruyen desde los avisos de Stripe eliminando duplicados; el monto usa el precio de lista (${{ precios_plan.mensual }} / ${{ precios_plan.anual }}), así que no refleja cupones.</p>
         </div>
- 
+
         <!-- NUEVOS USUARIOS Y TOP LEALES -->
         <div class="row g-3">
             <div class="col-12 col-xl-6">
                 <div class="panel-card h-100">
-                    <h5 class="panel-title">Quien se acaba de registrar</h5>
-                    <p class="panel-subtitle">Sirve para detectar rapido si entro una persona nueva.</p>
+                    <h5 class="panel-title">Quién se acaba de registrar</h5>
+                    <p class="panel-subtitle">{{ nuevos_usuarios_total }} registro{{ 's' if nuevos_usuarios_total != 1 }} en el periodo · últimos 10.</p>
                     <div class="table-responsive">
                         <table class="table dashboard-table">
                             <thead>
@@ -1208,8 +1259,8 @@
                                         <div class="identity-main">{{ usuario.company_name or usuario.username }}</div>
                                         <div class="identity-sub">{{ usuario.email }}</div>
                                     </td>
-                                    <td data-label="Plan"><span class="badge text-bg-light border">{{ usuario.plan_type or 'Free' }}</span></td>
-                                    <td data-label="Fecha" class="text-end">{{ usuario.created_at.strftime('%d/%m/%Y') if usuario.created_at else 'N/A' }}</td>
+                                    <td data-label="Plan"><span class="badge text-bg-light border">{{ (usuario.plan_type or 'free')|title }}</span></td>
+                                    <td data-label="Fecha" class="text-end">{{ a_local(usuario.created_at).strftime('%d/%m/%Y') if usuario.created_at else 'N/A' }}</td>
                                 </tr>
                                 {% else %}
                                 <tr><td colspan="3"><div class="empty-state">No hay usuarios nuevos para este periodo.</div></td></tr>
@@ -1222,7 +1273,7 @@
  
             <div class="col-12 col-xl-6">
                 <div class="panel-card h-100">
-                    <h5 class="panel-title">Usuarios con mas actividad</h5>
+                    <h5 class="panel-title">Usuarios con más actividad</h5>
                     <p class="panel-subtitle">Cotizaciones creadas en el periodo seleccionado.</p>
                     <div class="table-responsive">
                         <table class="table dashboard-table">
@@ -1265,8 +1316,8 @@
         <div class="row g-3">
             <div class="col-12 col-lg-5">
                 <div class="panel-card h-100">
-                    <h5 class="panel-title">Distribucion de suscripciones</h5>
-                    <p class="panel-subtitle">Solo usuarios activos por tipo de plan.</p>
+                    <h5 class="panel-title">¿Quién tiene acceso hoy?</h5>
+                    <p class="panel-subtitle">{{ activos }} clientes con acceso, por tipo.</p>
                     <div class="chart-box-sm"><canvas id="chartPlanes"></canvas></div>
                 </div>
             </div>
@@ -1283,14 +1334,15 @@
         {% if churn_reciente %}
         <div class="panel-card">
             <h5 class="panel-title">Bajas recientes</h5>
-            <p class="panel-subtitle">Clientes cancelados en el periodo, para dar seguimiento manual.</p>
+            <p class="panel-subtitle">Cancelaciones recibidas de Stripe en el periodo, para dar seguimiento manual.</p>
             <div class="table-responsive mt-2">
                 <table class="table dashboard-table">
                     <thead>
                         <tr>
                             <th>Cliente</th>
                             <th>Plan</th>
-                            <th class="text-end">Cancelacion</th>
+                            <th>Hoy</th>
+                            <th class="text-end">Cancelación</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1300,8 +1352,15 @@
                                 <div class="identity-main">{{ baja.company_name or baja.username }}</div>
                                 <div class="identity-sub">{{ baja.email }}</div>
                             </td>
-                            <td data-label="Plan">{{ baja.plan_type or 'N/A' }}</td>
-                            <td data-label="Cancelacion" class="text-end">{{ baja.fecha_cancelacion.strftime('%d/%m/%Y') if baja.fecha_cancelacion else 'Sin fecha' }}</td>
+                            <td data-label="Plan">{{ (baja.plan_type or 'N/A')|title }}</td>
+                            <td data-label="Hoy">
+                                {% if baja.regreso %}
+                                <span class="badge text-bg-success">Regresó</span>
+                                {% else %}
+                                <span class="badge text-bg-light border">{{ baja.estado_suscripcion or 'Sin estado' }}</span>
+                                {% endif %}
+                            </td>
+                            <td data-label="Cancelación" class="text-end">{{ baja.local.strftime('%d/%m/%Y') }}</td>
                         </tr>
                         {% endfor %}
                     </tbody>
@@ -1369,11 +1428,22 @@
                 data: {
                     labels: {{ meses_labels | tojson }},
                     datasets: [{
+                        type: 'bar',
                         label: 'Registros',
                         data: {{ usuarios_data | tojson }},
                         backgroundColor: '#2563eb',
                         borderRadius: 6,
-                        maxBarThickness: 36
+                        maxBarThickness: 36,
+                        yAxisID: 'y'
+                    }, {
+                        type: 'line',
+                        label: 'Ingresos ($)',
+                        data: {{ ingresos_data | tojson }},
+                        borderColor: '#16a34a',
+                        backgroundColor: '#16a34a',
+                        tension: 0.3,
+                        pointRadius: 3,
+                        yAxisID: 'y1'
                     }]
                 },
                 options: {
@@ -1383,8 +1453,14 @@
                     scales: {
                         y: {
                             beginAtZero: true,
-                            ticks: { stepSize: 1, color: textColor },
+                            ticks: { precision: 0, color: textColor },
                             grid: { color: gridColor }
+                        },
+                        y1: {
+                            beginAtZero: true,
+                            position: 'right',
+                            ticks: { color: textColor, callback: v => '$' + v.toLocaleString('es-MX') },
+                            grid: { display: false }
                         },
                         x: { grid: { display: false }, ticks: { color: textColor } }
                     },
@@ -1401,10 +1477,10 @@
             new Chart(ctxPlanes.getContext('2d'), {
                 type: 'doughnut',
                 data: {
-                    labels: ['Mensual', 'Anual', 'Free / Trial'],
+                    labels: ['Mensual', 'Anual', 'Cortesía', 'Prueba', 'Otros'],
                     datasets: [{
-                        data: [{{ planes_dict.mensual }}, {{ planes_dict.anual }}, {{ planes_dict.free }}],
-                        backgroundColor: ['#2563eb', '#16a34a', '#94a3b8'],
+                        data: [{{ planes_dict.mensual }}, {{ planes_dict.anual }}, {{ planes_dict.cortesia }}, {{ planes_dict.trial }}, {{ planes_dict.otros }}],
+                        backgroundColor: ['#2563eb', '#16a34a', '#f59e0b', '#a855f7', '#94a3b8'],
                         borderColor: cardBg,
                         borderWidth: 2
                     }]

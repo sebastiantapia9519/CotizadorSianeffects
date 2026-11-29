@@ -2067,7 +2067,7 @@ Tu trabajo:
 - Proponer acciones concretas.
 - Usar SOLO el contexto JSON recibido y el historial reciente.
 
-Si el usuario pide comparar meses, usa primero comparativa_mensual_admin.
+Si el usuario pide comparar meses, usa primero ultimos_12_meses. Respeta las "notas" del contexto sobre cómo se calcula cada cifra.
 
 Si una métrica no está disponible, acláralo.
 

@@ -1,12 +1,14 @@
-from datetime import timedelta
+from datetime import timedelta, timezone
 import re
+
+import pytz
 
 from flask import Blueprint, current_app, render_template, request, session
 from psycopg2.extras import RealDictCursor
 
 from db import get_db_connection
 from helpers import admin_required
-from utils.datetime_utils import ahora_sql, now_utc
+from utils.datetime_utils import now_utc
 
 dashboard_bp = Blueprint('dashboard', __name__)
 
@@ -20,16 +22,62 @@ CLIENTE_COTIZADOR_SQL = "role = 0 AND COALESCE(active_module, 'cotizador') = 'co
 ESTADOS_NO_ACTIVOS_SQL = "('cancelada', 'cancelado', 'pago fallido', 'vencida', 'vencido', 'expirada')"
 
 
-def _period_filter(column, mes_sel, anio_sel):
+TZ_LOCAL = 'America/Monterrey'
+PAGO_EXITOSO_SQL = """
+    l.modulo = 'Pagos'
+    AND (
+        l.accion ILIKE 'Activación PRO%%'
+        OR l.accion ILIKE 'Renovación PRO%%'
+        OR l.accion ILIKE 'Renovación %%exitosa'
+        OR l.accion ILIKE 'Renovación Automática Exitosa'
+    )
+"""
+# Ventanas para deduplicar los logs de pago (un mismo cobro deja 2-3 registros:
+# checkout.session.completed, invoice.paid con subscription_create y reintentos
+# del webhook de Stripe).
+VENTANA_MISMO_COBRO = timedelta(minutes=15)
+VENTANA_REINTENTO_AUTO = timedelta(days=20)
+SESSION_RE = re.compile(r'\b(cs_(?:live|test)_[A-Za-z0-9]+)')
+
+
+def _local_ts(col):
+    """Columna TIMESTAMP (sin zona, guardada en UTC) convertida a hora local."""
+    return f"(({col}) AT TIME ZONE 'UTC' AT TIME ZONE '{TZ_LOCAL}')"
+
+
+def _local_tstz(col):
+    """Columna TIMESTAMPTZ convertida a hora local."""
+    return f"(({col}) AT TIME ZONE '{TZ_LOCAL}')"
+
+
+def _period_filter(local_expr, mes_sel, anio_sel):
     clauses = []
     params = []
     if mes_sel:
-        clauses.append(f"to_char({column}, 'MM') = %s")
-        params.append(mes_sel)
+        clauses.append(f"EXTRACT(MONTH FROM {local_expr}) = %s")
+        params.append(int(mes_sel))
     if anio_sel:
-        clauses.append(f"to_char({column}, 'YYYY') = %s")
-        params.append(anio_sel)
+        clauses.append(f"EXTRACT(YEAR FROM {local_expr}) = %s")
+        params.append(int(anio_sel))
     return clauses, params
+
+
+def _a_local(dt):
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(pytz.timezone(TZ_LOCAL))
+
+
+def _en_periodo(dt_local, mes_sel, anio_sel):
+    if dt_local is None:
+        return False
+    if mes_sel and dt_local.month != int(mes_sel):
+        return False
+    if anio_sel and dt_local.year != int(anio_sel):
+        return False
+    return True
 
 
 def _infer_plan(*textos):
@@ -49,24 +97,89 @@ def _extraer_monto(detalle, plan):
     return PRECIOS_PLAN.get(plan, 0)
 
 
+def _reconstruir_pagos(logs):
+    """
+    Convierte los logs de pago (ordenados por usuario y fecha) en cobros reales.
+
+    - Un mismo ID de sesión de Stripe (cs_...) es un solo cobro.
+    - Logs a menos de 15 min del cobro anterior del mismo usuario son el mismo cobro.
+    - Un "Renovación Automática" a menos de 20 días del cobro anterior es el
+      invoice.paid del alta o un reintento del webhook, no un cobro nuevo.
+
+    Tipo de cada cobro: 'nuevo' (primer pago del usuario), 'reactivacion'
+    (vuelve a pasar por checkout) o 'renovacion' (cobro recurrente de Stripe).
+    """
+    pagos = []
+    por_usuario = {}
+    for log in logs:
+        uid = log['user_id']
+        estado = por_usuario.setdefault(uid, {'sesiones': set(), 'ultimo': None})
+        detalle = log.get('detalle') or ''
+        accion = (log.get('accion') or '')
+        fecha = log['created_at']
+        sid_match = SESSION_RE.search(detalle)
+        sid = sid_match.group(1) if sid_match else None
+        es_auto = 'automática' in accion.lower() or 'automatica' in accion.lower()
+
+        if sid and sid in estado['sesiones']:
+            continue
+        ultimo = estado['ultimo']
+        if ultimo is not None:
+            gap = fecha - ultimo['created_at']
+            if gap <= VENTANA_MISMO_COBRO or (es_auto and gap <= VENTANA_REINTENTO_AUTO):
+                if sid:
+                    estado['sesiones'].add(sid)
+                continue
+
+        plan = _infer_plan(accion, detalle, log.get('plan_type'))
+        if ultimo is None:
+            tipo = 'nuevo'
+        elif es_auto:
+            tipo = 'renovacion'
+        else:
+            tipo = 'reactivacion'
+
+        pago = {
+            'user_id': uid,
+            'username': log.get('username'),
+            'company_name': log.get('company_name'),
+            'email': log.get('email'),
+            'created_at': fecha,
+            'local': _a_local(fecha),
+            'plan': plan,
+            'tipo': tipo,
+            'monto': _extraer_monto(detalle, plan),
+        }
+        pagos.append(pago)
+        estado['ultimo'] = pago
+        if sid:
+            estado['sesiones'].add(sid)
+    return pagos
+
+
 @dashboard_bp.route('/dashboard')
 @admin_required
 def index():
     admin_name = session.get('username', 'Admin_Desconocido')
     admin_id = session.get('user_id', 'N/A')
 
-    conn = get_db_connection()
-    cursor = conn.cursor(cursor_factory=RealDictCursor)
-
     nombres_meses = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
     mes_sel = request.args.get('mes', "")
     anio_sel = request.args.get('anio', "")
+    if not (mes_sel.isdigit() and 1 <= int(mes_sel) <= 12):
+        mes_sel = ""
+    else:
+        mes_sel = f"{int(mes_sel):02d}"
+    if not (anio_sel.isdigit() and len(anio_sel) == 4):
+        anio_sel = ""
 
     ahora = now_utc()
-    semana_proxima = ahora + timedelta(days=7)
+    hoy_local = _a_local(ahora)
+
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
 
     try:
-        periodo_clauses, periodo_params = _period_filter('created_at', mes_sel, anio_sel)
         periodo_label = "Histórico total"
         if mes_sel and anio_sel:
             periodo_label = f"{nombres_meses[int(mes_sel) - 1]} {anio_sel}"
@@ -75,476 +188,390 @@ def index():
         elif anio_sel:
             periodo_label = f"Año {anio_sel}"
 
-        cursor.execute(f"SELECT COUNT(id) as total FROM usuarios WHERE {CLIENTE_COTIZADOR_SQL}")
-        total_usuarios = cursor.fetchone()['total'] or 0
-
+        # ------------------------------------------------------------------
+        # 1. Foto actual de la base de clientes (no depende del periodo)
+        # ------------------------------------------------------------------
         cursor.execute(
             f"""
-            SELECT COUNT(id) as total
+            WITH c AS (
+                SELECT
+                    LOWER(COALESCE(plan_type, 'free')) AS plan,
+                    LOWER(COALESCE(estado_suscripcion, '')) AS estado,
+                    subscription_end,
+                    stripe_subscription_id,
+                    (subscription_end >= %(ahora)s
+                     AND LOWER(COALESCE(estado_suscripcion, '')) NOT IN {ESTADOS_NO_ACTIVOS_SQL}) AS con_acceso
+                FROM usuarios
+                WHERE {CLIENTE_COTIZADOR_SQL}
+            )
+            SELECT
+                COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE con_acceso) AS con_acceso,
+                COUNT(*) FILTER (WHERE con_acceso AND plan = 'mensual' AND estado IN ('activo', 'activa')) AS mensual,
+                COUNT(*) FILTER (WHERE con_acceso AND plan = 'anual' AND estado IN ('activo', 'activa')) AS anual,
+                COUNT(*) FILTER (WHERE con_acceso AND plan IN ('mensual', 'anual') AND estado IN ('activo', 'activa')
+                                 AND stripe_subscription_id IS NULL) AS pago_manual,
+                COUNT(*) FILTER (WHERE con_acceso AND plan = 'cortesia') AS cortesia,
+                COUNT(*) FILTER (WHERE con_acceso AND estado = 'trial' AND plan NOT IN ('mensual', 'anual', 'cortesia')) AS trial,
+                COUNT(*) FILTER (WHERE con_acceso AND subscription_end < %(semana)s) AS vencen_7d,
+                COUNT(*) FILTER (WHERE con_acceso AND subscription_end < %(semana)s
+                                 AND plan IN ('mensual', 'anual')) AS vencen_7d_pago
+            FROM c
+            """,
+            {'ahora': ahora, 'semana': ahora + timedelta(days=7)}
+        )
+        foto = cursor.fetchone()
+        total_usuarios = foto['total'] or 0
+        activos = foto['con_acceso'] or 0
+        vencidos = max(total_usuarios - activos, 0)
+        proximos_a_vencer = foto['vencen_7d'] or 0
+
+        planes_dict = {
+            'mensual': foto['mensual'] or 0,
+            'anual': foto['anual'] or 0,
+            'cortesia': foto['cortesia'] or 0,
+            'trial': foto['trial'] or 0,
+        }
+        planes_dict['otros'] = max(activos - sum(planes_dict.values()), 0)
+        planes_dict['free'] = planes_dict['cortesia'] + planes_dict['trial'] + planes_dict['otros']
+        mrr_total = planes_dict['mensual'] * PRECIO_MENSUAL + planes_dict['anual'] * (PRECIO_ANUAL / 12)
+
+        # Pagos fallidos recientes de clientes que hoy no tienen acceso
+        cursor.execute(
+            f"""
+            SELECT COUNT(DISTINCT l.user_id) AS total
+            FROM logs_actividad l
+            JOIN usuarios u ON u.id = l.user_id
+            WHERE l.modulo = 'Pagos' AND l.accion = 'Fallo de Pago'
+              AND l.created_at >= %s
+              AND u.role = 0 AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
+              AND NOT (u.subscription_end >= %s
+                       AND LOWER(COALESCE(u.estado_suscripcion, '')) NOT IN {ESTADOS_NO_ACTIVOS_SQL})
+            """,
+            (ahora - timedelta(days=30), ahora)
+        )
+        pagos_fallidos_30d = cursor.fetchone()['total'] or 0
+
+        # ------------------------------------------------------------------
+        # 2. Cobros reales reconstruidos desde los logs (historia completa)
+        # ------------------------------------------------------------------
+        cursor.execute(
+            f"""
+            SELECT l.user_id, l.accion, l.detalle, l.created_at,
+                   u.username, u.email, u.company_name, u.plan_type
+            FROM logs_actividad l
+            JOIN usuarios u ON u.id = l.user_id
+            WHERE {PAGO_EXITOSO_SQL}
+              AND u.role = 0
+              AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
+            ORDER BY l.user_id, l.created_at
+            """
+        )
+        pagos = _reconstruir_pagos(cursor.fetchall())
+        pagos_periodo = [p for p in pagos if _en_periodo(p['local'], mes_sel, anio_sel)]
+        nuevos_pro = sum(1 for p in pagos_periodo if p['tipo'] == 'nuevo')
+        reactivaciones = sum(1 for p in pagos_periodo if p['tipo'] == 'reactivacion')
+        renovaciones = sum(1 for p in pagos_periodo if p['tipo'] == 'renovacion')
+        ingresos_brutos = round(sum(p['monto'] for p in pagos_periodo), 2)
+
+        primer_pago, ultimo_pago = {}, {}
+        for p in pagos:
+            primer_pago.setdefault(p['user_id'], p['created_at'])
+            ultimo_pago[p['user_id']] = p['created_at']
+
+        # ------------------------------------------------------------------
+        # 3. Bajas: eventos de cancelación de Stripe (el estado actual se
+        #    sobrescribe con "Pago Fallido" o con una nueva suscripción)
+        # ------------------------------------------------------------------
+        cursor.execute(
+            """
+            SELECT DISTINCT ON (l.user_id, (l.created_at AT TIME ZONE %s)::date)
+                   l.user_id, l.created_at, u.username, u.email, u.company_name,
+                   u.plan_type, u.estado_suscripcion, u.subscription_end
+            FROM logs_actividad l
+            JOIN usuarios u ON u.id = l.user_id
+            WHERE l.modulo = 'Pagos' AND l.accion = 'Suscripción Finalizada'
+              AND u.role = 0 AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
+            ORDER BY l.user_id, (l.created_at AT TIME ZONE %s)::date, l.created_at
+            """,
+            (TZ_LOCAL, TZ_LOCAL)
+        )
+        bajas = []
+        for b in cursor.fetchall():
+            fecha = b['created_at']
+            regreso = ultimo_pago.get(b['user_id']) is not None and ultimo_pago[b['user_id']] > fecha
+            bajas.append({**b, 'local': _a_local(fecha), 'fecha_cancelacion': fecha, 'regreso': regreso})
+        bajas.sort(key=lambda b: b['created_at'], reverse=True)
+        bajas_periodo = [b for b in bajas if _en_periodo(b['local'], mes_sel, anio_sel)]
+        churn_total = len(bajas_periodo)
+        churn_reciente = bajas_periodo[:10]
+
+        # ------------------------------------------------------------------
+        # 4. Suscripciones de pago vigentes
+        # ------------------------------------------------------------------
+        cursor.execute(
+            f"""
+            SELECT id, username, email, company_name,
+                   LOWER(COALESCE(plan_type, 'free')) AS plan_type,
+                   estado_suscripcion, subscription_end, created_at,
+                   stripe_subscription_id
             FROM usuarios
-            WHERE {CLIENTE_COTIZADOR_SQL}
+            WHERE LOWER(COALESCE(estado_suscripcion, '')) IN ('activo', 'activa')
+              AND {CLIENTE_COTIZADOR_SQL}
               AND subscription_end >= %s
-              AND LOWER(COALESCE(estado_suscripcion, '')) NOT IN {ESTADOS_NO_ACTIVOS_SQL}
+              AND LOWER(COALESCE(plan_type, 'free')) IN ('mensual', 'anual')
+            ORDER BY subscription_end ASC
             """,
             (ahora,)
         )
-        activos = cursor.fetchone()['total'] or 0
-        vencidos = max(total_usuarios - activos, 0)
-
-        cursor.execute(
-            """
-            SELECT COUNT(id) as total
-            FROM usuarios
-            WHERE role = 0
-              AND COALESCE(active_module, 'cotizador') = 'cotizador'
-              AND subscription_end BETWEEN %s AND %s
-              AND LOWER(COALESCE(estado_suscripcion, '')) NOT IN ('cancelada', 'cancelado', 'pago fallido', 'vencida', 'vencido', 'expirada')
-            """,
-            (ahora, semana_proxima)
-        )
-        proximos_a_vencer = cursor.fetchone()['total'] or 0
-
-        query_nuevos_usuarios = """
-            SELECT id, username, email, company_name, created_at, plan_type,
-                   estado_suscripcion, subscription_end
-            FROM usuarios
-            WHERE role = 0
-              AND COALESCE(active_module, 'cotizador') = 'cotizador'
-        """
-        params_nuevos_usuarios = []
-        if periodo_clauses:
-            query_nuevos_usuarios += " AND " + " AND ".join(periodo_clauses)
-            params_nuevos_usuarios.extend(periodo_params)
-        query_nuevos_usuarios += " ORDER BY created_at DESC LIMIT 10"
-        cursor.execute(query_nuevos_usuarios, params_nuevos_usuarios)
-        nuevos_usuarios = cursor.fetchall()
-        nuevos_usuarios_total = len(nuevos_usuarios)
-
-        if periodo_clauses:
-            cursor.execute(
-                f"SELECT COUNT(id) as total FROM usuarios WHERE {CLIENTE_COTIZADOR_SQL} AND " + " AND ".join(periodo_clauses),
-                periodo_params
-            )
-            nuevos_usuarios_total = cursor.fetchone()['total'] or 0
-
-        cursor.execute("""
-            SELECT LOWER(COALESCE(plan_type, 'free')) as plan_normalizado, COUNT(id) as cantidad
-            FROM usuarios
-            WHERE LOWER(COALESCE(estado_suscripcion, '')) IN ('activo', 'activa')
-              AND role = 0
-              AND COALESCE(active_module, 'cotizador') = 'cotizador'
-              AND subscription_end > %s
-            GROUP BY LOWER(COALESCE(plan_type, 'free'))
-        """, (ahora,))
-        desglose_planes = cursor.fetchall()
-
-        planes_dict = {'mensual': 0, 'anual': 0, 'free': 0}
-        mrr_total = 0
-        for fila in desglose_planes:
-            tipo = (fila['plan_normalizado'] or 'free').strip().lower()
-            cantidad = fila['cantidad'] or 0
-            if tipo not in ('mensual', 'anual'):
-                tipo = 'free'
-            planes_dict[tipo] += cantidad
-            if tipo == 'mensual':
-                mrr_total += cantidad * PRECIO_MENSUAL
-            elif tipo == 'anual':
-                mrr_total += cantidad * (PRECIO_ANUAL / 12)
-
-        cursor.execute("""
-            SELECT COUNT(id) as total
-            FROM usuarios
-            WHERE role = 0
-              AND COALESCE(active_module, 'cotizador') = 'cotizador'
-              AND subscription_end > %s
-              AND LOWER(COALESCE(estado_suscripcion, '')) NOT IN ('cancelada', 'cancelado', 'pago fallido', 'vencida', 'vencido', 'expirada')
-              AND LOWER(COALESCE(plan_type, 'free')) NOT IN ('mensual', 'anual')
-        """, (ahora,))
-        planes_dict['free'] = cursor.fetchone()['total'] or 0
-
-        cursor.execute("""
-            SELECT id, username, email, company_name, LOWER(COALESCE(plan_type, 'free')) as plan_type,
-                   estado_suscripcion, subscription_end, created_at,
-                   (
-                       SELECT MIN(l.created_at)
-                       FROM logs_actividad l
-                       WHERE l.user_id = usuarios.id
-                         AND l.modulo = 'Pagos'
-                         AND (
-                             l.accion ILIKE 'Activación PRO%%'
-                             OR l.accion ILIKE 'Renovación PRO%%'
-                             OR l.accion ILIKE 'Renovación %%exitosa'
-                             OR l.accion ILIKE 'Renovación Automática Exitosa'
-                         )
-                   ) as fecha_suscripcion
-            FROM usuarios
-            WHERE LOWER(COALESCE(estado_suscripcion, '')) IN ('activo', 'activa')
-              AND role = 0
-              AND COALESCE(active_module, 'cotizador') = 'cotizador'
-              AND subscription_end > %s
-              AND LOWER(COALESCE(plan_type, 'free')) IN ('mensual', 'anual')
-            ORDER BY
-                CASE LOWER(COALESCE(plan_type, 'free')) WHEN 'mensual' THEN 1 WHEN 'anual' THEN 2 ELSE 3 END,
-                subscription_end ASC
-        """, (ahora,))
         suscripciones_activas = []
+        mrr_stripe = 0
         for usuario in cursor.fetchall():
-            plan = (usuario['plan_type'] or 'free').lower()
+            plan = usuario['plan_type']
             cobro_plan = PRECIOS_PLAN.get(plan, 0)
             aporte_mensual = cobro_plan if plan == 'mensual' else round(cobro_plan / 12, 2)
+            origen = 'Stripe' if usuario['stripe_subscription_id'] else 'Manual'
+            if origen == 'Stripe':
+                mrr_stripe += aporte_mensual
             suscripciones_activas.append({
                 **usuario,
                 'cobro_plan': cobro_plan,
                 'aporte_mensual': aporte_mensual,
-                'fecha_suscripcion_real': usuario['fecha_suscripcion'] or usuario['created_at'],
+                'origen': origen,
+                'fecha_suscripcion_real': _a_local(primer_pago.get(usuario['id']) or usuario['created_at']),
+                'ultimo_pago': _a_local(ultimo_pago.get(usuario['id'])),
+                'vence_local': _a_local(usuario['subscription_end']),
+                'dias_restantes': (usuario['subscription_end'].replace(tzinfo=timezone.utc) - ahora).days
+                                  if usuario['subscription_end'] else None,
             })
+        mrr_manual = round(mrr_total - mrr_stripe, 2)
 
-        query_pagos = """
-            SELECT l.id, l.user_id, l.accion, l.detalle, l.created_at,
-                   u.username, u.email, u.company_name, u.plan_type
-            FROM logs_actividad l
-            JOIN usuarios u ON u.id = l.user_id
-            WHERE l.modulo = 'Pagos'
-              AND u.role = 0
-              AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
-              AND (
-                l.accion ILIKE 'Activación PRO%%'
-                OR l.accion ILIKE 'Renovación PRO%%'
-                OR l.accion ILIKE 'Renovación %%exitosa'
-                OR l.accion ILIKE 'Renovación Automática Exitosa'
-              )
-        """
-        params_pagos = []
-        pago_clauses, pago_params = _period_filter('l.created_at', mes_sel, anio_sel)
-        if pago_clauses:
-            query_pagos += " AND " + " AND ".join(pago_clauses)
-            params_pagos.extend(pago_params)
-        query_pagos += " ORDER BY l.created_at DESC"
-        cursor.execute(query_pagos, params_pagos)
-        pagos_db = cursor.fetchall()
+        # ------------------------------------------------------------------
+        # 5. Registros en el periodo
+        # ------------------------------------------------------------------
+        created_local = _local_ts('created_at')
+        periodo_clauses, periodo_params = _period_filter(created_local, mes_sel, anio_sel)
+        where_periodo = (" AND " + " AND ".join(periodo_clauses)) if periodo_clauses else ""
 
-        pagos_unicos = {}
-        nuevos_pro = 0
-        renovaciones = 0
-        ingresos_renovaciones = 0
-
-        for pago in pagos_db:
-            plan = _infer_plan(pago.get('accion'), pago.get('detalle'), pago.get('plan_type'))
-            fecha = pago.get('created_at')
-            fecha_key = fecha.strftime('%Y-%m-%d') if fecha else 'sin-fecha'
-            key = (pago.get('user_id'), plan, fecha_key)
-            if 'activación' in (pago.get('accion') or '').lower():
-                pagos_unicos[key] = pago
-            else:
-                renovaciones += 1
-                ingresos_renovaciones += _extraer_monto(pago.get('detalle'), plan)
-
-        nuevos_pro = len(pagos_unicos)
-        ingresos_activaciones = sum(
-            _extraer_monto(pago.get('detalle'), _infer_plan(pago.get('accion'), pago.get('detalle'), pago.get('plan_type')))
-            for pago in pagos_unicos.values()
+        cursor.execute(
+            f"""
+            SELECT id, username, email, company_name, created_at, plan_type,
+                   estado_suscripcion, subscription_end
+            FROM usuarios
+            WHERE {CLIENTE_COTIZADOR_SQL} {where_periodo}
+            ORDER BY created_at DESC
+            LIMIT 10
+            """,
+            periodo_params
         )
-        ingresos_brutos = round(ingresos_activaciones + ingresos_renovaciones, 2)
+        nuevos_usuarios = cursor.fetchall()
+        cursor.execute(
+            f"SELECT COUNT(id) AS total FROM usuarios WHERE {CLIENTE_COTIZADOR_SQL} {where_periodo}",
+            periodo_params
+        )
+        nuevos_usuarios_total = cursor.fetchone()['total'] or 0
 
-        query_churn = """
-            SELECT u.id, u.username, u.email, u.company_name, u.plan_type, u.fecha_cancelacion
-            FROM usuarios u
-            WHERE LOWER(COALESCE(u.estado_suscripcion, '')) IN ('cancelada', 'cancelado')
-              AND u.role = 0
-              AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
-        """
-        params_churn = []
-        churn_clauses, churn_params = _period_filter('u.fecha_cancelacion', mes_sel, anio_sel)
-        if churn_clauses:
-            query_churn += " AND " + " AND ".join(churn_clauses)
-            params_churn.extend(churn_params)
-        query_churn += " ORDER BY u.fecha_cancelacion DESC NULLS LAST LIMIT 10"
-        cursor.execute(query_churn, params_churn)
-        churn_reciente = cursor.fetchall()
+        # ------------------------------------------------------------------
+        # 6. Uso: top usuarios y segmentos por cotizaciones del periodo
+        # ------------------------------------------------------------------
+        venta_clauses, venta_params = _period_filter(_local_tstz('v.fecha'), mes_sel, anio_sel)
+        join_venta = ("AND " + " AND ".join(venta_clauses)) if venta_clauses else ""
 
-        if churn_clauses:
-            cursor.execute(
-                """
-                SELECT COUNT(id) as total
-                FROM usuarios u
-                WHERE LOWER(COALESCE(u.estado_suscripcion, '')) IN ('cancelada', 'cancelado')
-                  AND u.role = 0
-                  AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
-                  AND """ + " AND ".join(churn_clauses),
-                churn_params
-            )
-            churn_total = cursor.fetchone()['total'] or 0
-        else:
-            churn_total = len(churn_reciente)
-            cursor.execute("""
-                SELECT COUNT(id) as total
-                FROM usuarios
-                WHERE LOWER(COALESCE(estado_suscripcion, '')) IN ('cancelada', 'cancelado')
-                  AND role = 0
-                  AND COALESCE(active_module, 'cotizador') = 'cotizador'
-            """)
-            churn_total = cursor.fetchone()['total'] or 0
-
-        query_heavy = """
+        cursor.execute(
+            f"""
             SELECT u.username, u.company_name, u.subscription_end,
-                   (
-                       u.subscription_end >= %s
-                       AND LOWER(COALESCE(u.estado_suscripcion, '')) NOT IN ('cancelada', 'cancelado', 'pago fallido', 'vencida', 'vencido', 'expirada')
-                   ) as suscripcion_activa,
-                   COUNT(v.id) as total_cotizaciones
+                   (u.subscription_end >= %s
+                    AND LOWER(COALESCE(u.estado_suscripcion, '')) NOT IN {ESTADOS_NO_ACTIVOS_SQL}) AS suscripcion_activa,
+                   COUNT(v.id) AS total_cotizaciones
             FROM usuarios u
-            LEFT JOIN ventas v ON u.id = v.user_id
-            WHERE u.role = 0
-              AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
-        """
-        params_heavy = [ahora]
-        venta_clauses, venta_params = _period_filter('v.fecha', mes_sel, anio_sel)
-        if venta_clauses:
-            query_heavy += " AND " + " AND ".join(venta_clauses)
-            params_heavy.extend(venta_params)
-        query_heavy += """
-            GROUP BY u.id, u.username, u.company_name, u.subscription_end, suscripcion_activa
+            JOIN ventas v ON u.id = v.user_id {join_venta}
+            WHERE u.role = 0 AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
+            GROUP BY u.id
             ORDER BY total_cotizaciones DESC
             LIMIT 5
-        """
-        cursor.execute(query_heavy, params_heavy)
+            """,
+            [ahora] + venta_params
+        )
         top_leales = cursor.fetchall()
 
-        meses_labels, usuarios_data, comparativa_registros = [], [], []
-        comparativa_mensual_admin = []
-        total_mes_anterior = None
-        for i in range(-11, 1):
-            fecha_dt = ahora_sql(meses=i, as_string=False)
-            y, m = str(fecha_dt.year), f"{fecha_dt.month:02d}"
-            mes_label = f"{nombres_meses[int(m) - 1]} {y}"
-            meses_labels.append(mes_label)
-            inicio_mes = fecha_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            if fecha_dt.month == 12:
-                fin_mes = fecha_dt.replace(year=fecha_dt.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-            else:
-                fin_mes = fecha_dt.replace(month=fecha_dt.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        cursor.execute(
+            f"""
+            SELECT
+                COUNT(*) FILTER (WHERE n <= 2) AS sin_uso,
+                COUNT(*) FILTER (WHERE n BETWEEN 3 AND 14) AS adopcion,
+                COUNT(*) FILTER (WHERE n >= 15) AS power
+            FROM (
+                SELECT COUNT(v.id) AS n
+                FROM usuarios u
+                LEFT JOIN ventas v ON u.id = v.user_id {join_venta}
+                WHERE u.role = 0 AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
+                GROUP BY u.id
+            ) t
+            """,
+            venta_params
+        )
+        seg = cursor.fetchone()
+        segmentos = {
+            "Sin uso (0-2)": seg['sin_uso'] or 0,
+            "En adopción (3-14)": seg['adopcion'] or 0,
+            "Power users (15+)": seg['power'] or 0,
+        }
 
-            cursor.execute("""
-                SELECT COUNT(id) as total
-                FROM usuarios
-                WHERE role = 0
-                  AND COALESCE(active_module, 'cotizador') = 'cotizador'
-                  AND to_char(created_at, 'MM') = %s
-                  AND to_char(created_at, 'YYYY') = %s
-            """, (m, y))
-            total_mes = cursor.fetchone()['total'] or 0
-            usuarios_data.append(total_mes)
+        # ------------------------------------------------------------------
+        # 7. Últimos 12 meses (hora local), 2 consultas en vez de 60
+        # ------------------------------------------------------------------
+        meses = []
+        y, m = hoy_local.year, hoy_local.month
+        for _ in range(12):
+            meses.append((y, m))
+            m -= 1
+            if m == 0:
+                y, m = y - 1, 12
+        meses.reverse()
+        inicio_rango = f"{meses[0][0]}-{meses[0][1]:02d}-01"
+
+        cursor.execute(
+            f"""
+            SELECT EXTRACT(YEAR FROM {created_local})::int AS y,
+                   EXTRACT(MONTH FROM {created_local})::int AS m,
+                   COUNT(*) AS total
+            FROM usuarios
+            WHERE {CLIENTE_COTIZADOR_SQL} AND {created_local} >= %s::date
+            GROUP BY 1, 2
+            """,
+            (inicio_rango,)
+        )
+        registros_mes = {(r['y'], r['m']): r['total'] for r in cursor.fetchall()}
+
+        fecha_local = _local_tstz('v.fecha')
+        cursor.execute(
+            f"""
+            SELECT EXTRACT(YEAR FROM {fecha_local})::int AS y,
+                   EXTRACT(MONTH FROM {fecha_local})::int AS m,
+                   COUNT(*) AS total
+            FROM ventas v
+            JOIN usuarios u ON u.id = v.user_id
+            WHERE u.role = 0 AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
+              AND {fecha_local} >= %s::date
+            GROUP BY 1, 2
+            """,
+            (inicio_rango,)
+        )
+        cotizaciones_mes = {(r['y'], r['m']): r['total'] for r in cursor.fetchall()}
+
+        meses_labels, usuarios_data, ingresos_data = [], [], []
+        comparativa_registros, comparativa_mensual_admin = [], []
+        total_mes_anterior = None
+        for (y, m) in meses:
+            mes_label = f"{nombres_meses[m - 1]} {y}"
+            pagos_mes = [p for p in pagos if p['local'].year == y and p['local'].month == m]
+            bajas_mes = sum(1 for b in bajas if b['local'].year == y and b['local'].month == m)
+            total_mes = registros_mes.get((y, m), 0)
+            ingresos_mes = round(sum(p['monto'] for p in pagos_mes), 2)
 
             diferencia = None if total_mes_anterior is None else total_mes - total_mes_anterior
             if total_mes_anterior in (None, 0):
                 porcentaje = None if total_mes_anterior is None else (100 if total_mes > 0 else 0)
             else:
                 porcentaje = round((diferencia / total_mes_anterior) * 100, 1)
+            total_mes_anterior = total_mes
 
-            comparativa_registros.append({
+            fila = {
                 'mes': mes_label,
+                'periodo': f"{y}-{m:02d}",
+                'registros': total_mes,
                 'total': total_mes,
                 'diferencia': diferencia,
                 'porcentaje': porcentaje,
-            })
-            total_mes_anterior = total_mes
-
-            cursor.execute("""
-                SELECT
-                    COUNT(*) FILTER (
-                        WHERE l.modulo = 'Pagos'
-                          AND l.accion ILIKE 'Activación PRO%%'
-                    ) as nuevos_pro,
-                    COUNT(*) FILTER (
-                        WHERE l.modulo = 'Pagos'
-                          AND (
-                            l.accion ILIKE 'Renovación PRO%%'
-                            OR l.accion ILIKE 'Renovación %%exitosa'
-                            OR l.accion ILIKE 'Renovación Automática Exitosa'
-                          )
-                    ) as renovaciones
-                FROM logs_actividad l
-                JOIN usuarios u ON u.id = l.user_id
-                WHERE l.created_at >= %s AND l.created_at < %s
-                  AND u.role = 0
-                  AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
-            """, (inicio_mes, fin_mes))
-            pagos_mes = cursor.fetchone() or {}
-
-            cursor.execute("""
-                SELECT COUNT(id) as total
-                FROM usuarios
-                WHERE role = 0
-                  AND COALESCE(active_module, 'cotizador') = 'cotizador'
-                  AND LOWER(COALESCE(estado_suscripcion, '')) IN ('cancelada', 'cancelado')
-                  AND fecha_cancelacion >= %s
-                  AND fecha_cancelacion < %s
-            """, (inicio_mes, fin_mes))
-            bajas_mes = cursor.fetchone()['total'] or 0
-
-            cursor.execute("""
-                SELECT
-                    COUNT(id) FILTER (
-                        WHERE subscription_end >= %s
-                          AND LOWER(COALESCE(estado_suscripcion, '')) NOT IN ('cancelada', 'cancelado', 'pago fallido', 'vencida', 'vencido', 'expirada')
-                    ) as activos_cierre,
-                    COUNT(id) FILTER (
-                        WHERE subscription_end < %s
-                           OR subscription_end IS NULL
-                           OR LOWER(COALESCE(estado_suscripcion, '')) IN ('cancelada', 'cancelado', 'pago fallido', 'vencida', 'vencido', 'expirada')
-                    ) as vencidos_cierre,
-                    COUNT(id) FILTER (
-                        WHERE subscription_end >= %s
-                          AND LOWER(COALESCE(estado_suscripcion, '')) IN ('activo', 'activa')
-                          AND LOWER(COALESCE(plan_type, 'free')) = 'mensual'
-                    ) as mensual_cierre,
-                    COUNT(id) FILTER (
-                        WHERE subscription_end >= %s
-                          AND LOWER(COALESCE(estado_suscripcion, '')) IN ('activo', 'activa')
-                          AND LOWER(COALESCE(plan_type, 'free')) = 'anual'
-                    ) as anual_cierre
-                FROM usuarios
-                WHERE role = 0
-                  AND COALESCE(active_module, 'cotizador') = 'cotizador'
-                  AND created_at < %s
-            """, (fin_mes, fin_mes, fin_mes, fin_mes, fin_mes))
-            snapshot_mes = cursor.fetchone() or {}
-
-            cursor.execute("""
-                SELECT COUNT(v.id) as total
-                FROM ventas v
-                JOIN usuarios u ON u.id = v.user_id
-                WHERE u.role = 0
-                  AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
-                  AND v.fecha >= %s
-                  AND v.fecha < %s
-            """, (inicio_mes, fin_mes))
-            cotizaciones_mes = cursor.fetchone()['total'] or 0
-
-            mensual_cierre = snapshot_mes.get('mensual_cierre') or 0
-            anual_cierre = snapshot_mes.get('anual_cierre') or 0
-            mrr_estimado_mes = round(
-                (mensual_cierre * PRECIO_MENSUAL) + (anual_cierre * (PRECIO_ANUAL / 12)),
-                2
-            )
-            comparativa_mensual_admin.append({
-                'mes': mes_label,
-                'periodo': f"{y}-{m}",
-                'registros': total_mes,
-                'nuevos_pro': pagos_mes.get('nuevos_pro') or 0,
-                'renovaciones': pagos_mes.get('renovaciones') or 0,
+                'nuevos_pro': sum(1 for p in pagos_mes if p['tipo'] == 'nuevo'),
+                'reactivaciones': sum(1 for p in pagos_mes if p['tipo'] == 'reactivacion'),
+                'renovaciones': sum(1 for p in pagos_mes if p['tipo'] == 'renovacion'),
                 'bajas': bajas_mes,
-                'activos_cierre': snapshot_mes.get('activos_cierre') or 0,
-                'vencidos_cierre': snapshot_mes.get('vencidos_cierre') or 0,
-                'mensual_cierre': mensual_cierre,
-                'anual_cierre': anual_cierre,
-                'mrr_estimado_cierre': mrr_estimado_mes,
-                'cotizaciones': cotizaciones_mes,
-            })
+                'ingresos': ingresos_mes,
+                'cotizaciones': cotizaciones_mes.get((y, m), 0),
+                'es_actual': (y, m) == (hoy_local.year, hoy_local.month),
+            }
+            meses_labels.append(mes_label)
+            usuarios_data.append(total_mes)
+            ingresos_data.append(ingresos_mes)
+            comparativa_registros.append(fila)
+            comparativa_mensual_admin.append({k: v for k, v in fila.items() if k not in ('total', 'es_actual')})
 
-        segmentos = {"Sin uso (0-2)": 0, "En adopción (3-14)": 0, "Power users (15+)": 0}
-        query_segmentos = """
-            SELECT COUNT(v.id) as total_v
-            FROM usuarios u
-            LEFT JOIN ventas v ON u.id = v.user_id
-        """
-        params_seg = []
-        if venta_clauses:
-            query_segmentos = """
-                SELECT COUNT(v.id) as total_v
-                FROM usuarios u
-                LEFT JOIN ventas v ON u.id = v.user_id
-                  AND """ + " AND ".join(venta_clauses) + """
-            """
-            params_seg.extend(venta_params)
-        query_segmentos += """
-            WHERE u.role = 0
-              AND COALESCE(u.active_module, 'cotizador') = 'cotizador'
-        """
-        query_segmentos += " GROUP BY u.id"
-        cursor.execute(query_segmentos, params_seg)
-        for user in cursor.fetchall():
-            cots = user['total_v'] or 0
-            if cots <= 2:
-                segmentos["Sin uso (0-2)"] += 1
-            elif cots <= 14:
-                segmentos["En adopción (3-14)"] += 1
-            else:
-                segmentos["Power users (15+)"] += 1
+        # ------------------------------------------------------------------
+        # 8. Contexto para el analista IA (mismas cifras que se muestran)
+        # ------------------------------------------------------------------
+        def _fmt(dt):
+            return dt.strftime('%Y-%m-%d') if dt else None
 
         admin_dashboard_context = {
             'periodo': periodo_label,
+            'notas': [
+                'Cobros reconstruidos desde logs de Stripe deduplicados; montos a precio de lista (no incluye cupones).',
+                'MRR = suscripciones de pago vigentes hoy (mensual + anual/12).',
+                'Bajas = cancelaciones recibidas de Stripe; "regreso" indica que volvió a pagar después.',
+            ],
             'metricas': {
-                'total_usuarios': total_usuarios,
-                'activos': activos,
-                'vencidos': vencidos,
-                'proximos_a_vencer_7_dias': proximos_a_vencer,
+                'total_clientes': total_usuarios,
+                'con_acceso': activos,
+                'sin_acceso': vencidos,
+                'vencen_7_dias': proximos_a_vencer,
+                'pagos_fallidos_30d_sin_recuperar': pagos_fallidos_30d,
                 'mrr_estimado': round(mrr_total, 2),
-                'ingreso_mensual_esperado': round(ingresos_brutos, 2),
+                'mrr_stripe': round(mrr_stripe, 2),
+                'mrr_manual': mrr_manual,
+                'ingresos_del_periodo': ingresos_brutos,
                 'nuevos_pro': nuevos_pro,
+                'reactivaciones': reactivaciones,
                 'renovaciones': renovaciones,
                 'bajas': churn_total,
-                'nuevos_usuarios': nuevos_usuarios_total,
+                'nuevos_registros': nuevos_usuarios_total,
             },
-            'planes_activos': {
-                'mensual': planes_dict['mensual'],
-                'anual': planes_dict['anual'],
-                'free_trial': planes_dict['free'],
-            },
+            'planes_con_acceso': planes_dict,
             'segmentos_uso': segmentos,
-            'registros_ultimos_12_meses': comparativa_registros,
-            'comparativa_mensual_admin': comparativa_mensual_admin,
+            'ultimos_12_meses': comparativa_mensual_admin,
             'usuarios_mas_activos': [
                 {
                     'empresa': row.get('company_name') or row.get('username'),
-                    'usuario': row.get('username'),
                     'cotizaciones': int(row.get('total_cotizaciones') or 0),
                     'suscripcion_activa': bool(row.get('suscripcion_activa')),
-                    'vence': row.get('subscription_end').strftime('%Y-%m-%d') if row.get('subscription_end') else None,
                 }
                 for row in top_leales
-            ],
-            'nuevos_usuarios_recientes': [
-                {
-                    'empresa': row.get('company_name') or row.get('username'),
-                    'usuario': row.get('username'),
-                    'plan': row.get('plan_type') or 'free',
-                    'estado': row.get('estado_suscripcion'),
-                    'creado': row.get('created_at').strftime('%Y-%m-%d') if row.get('created_at') else None,
-                    'vence': row.get('subscription_end').strftime('%Y-%m-%d') if row.get('subscription_end') else None,
-                }
-                for row in nuevos_usuarios[:10]
             ],
             'suscripciones_activas': [
                 {
                     'empresa': row.get('company_name') or row.get('username'),
-                    'usuario': row.get('username'),
                     'plan': row.get('plan_type'),
+                    'origen': row['origen'],
                     'aporte_mensual': float(row.get('aporte_mensual') or 0),
-                    'vence': row.get('subscription_end').strftime('%Y-%m-%d') if row.get('subscription_end') else None,
+                    'vence': _fmt(row['vence_local']),
                 }
                 for row in suscripciones_activas[:20]
             ],
             'bajas_recientes': [
                 {
                     'empresa': row.get('company_name') or row.get('username'),
-                    'usuario': row.get('username'),
                     'plan': row.get('plan_type'),
-                    'fecha_cancelacion': row.get('fecha_cancelacion').strftime('%Y-%m-%d') if row.get('fecha_cancelacion') else None,
+                    'fecha': _fmt(row['local']),
+                    'regreso': row['regreso'],
                 }
-                for row in churn_reciente[:10]
+                for row in churn_reciente
             ],
         }
+
+        anio_actual = hoy_local.year
         return render_template(
             'dashboard/index.html',
             total_usuarios=total_usuarios,
             activos=activos,
             vencidos=vencidos,
             proximos_a_vencer=proximos_a_vencer,
+            vencen_7d_pago=foto['vencen_7d_pago'] or 0,
+            pagos_fallidos_30d=pagos_fallidos_30d,
             ahora_actual=ahora,
             top_leales=top_leales,
             meses_labels=meses_labels,
             usuarios_data=usuarios_data,
+            ingresos_data=ingresos_data,
             comparativa_registros=comparativa_registros,
             seg_labels=list(segmentos.keys()),
             seg_data=list(segmentos.values()),
@@ -552,20 +579,25 @@ def index():
             anio_sel=anio_sel,
             periodo_label=periodo_label,
             lista_meses=[(f"{i:02d}", nombres_meses[i - 1]) for i in range(1, 13)],
-            lista_anios=[2025, 2026, 2027, 2028],
+            lista_anios=list(range(2025, anio_actual + 2)),
             mrr_total=round(mrr_total, 2),
-            ingresos_brutos=round(ingresos_brutos, 2),
+            mrr_stripe=round(mrr_stripe, 2),
+            mrr_manual=mrr_manual,
+            ingresos_brutos=ingresos_brutos,
             planes_dict=planes_dict,
+            pago_manual=foto['pago_manual'] or 0,
             suscripciones_activas=suscripciones_activas,
             churn_total=churn_total,
             churn_reciente=churn_reciente,
             nuevos_pro=nuevos_pro,
+            reactivaciones=reactivaciones,
             renovaciones=renovaciones,
-            pagos_total=nuevos_pro + renovaciones,
+            pagos_total=len(pagos_periodo),
             nuevos_usuarios=nuevos_usuarios,
             nuevos_usuarios_total=nuevos_usuarios_total,
             precios_plan={'mensual': PRECIO_MENSUAL, 'anual': PRECIO_ANUAL},
-            admin_dashboard_context=admin_dashboard_context
+            admin_dashboard_context=admin_dashboard_context,
+            a_local=_a_local,
         )
 
     except Exception as e:
