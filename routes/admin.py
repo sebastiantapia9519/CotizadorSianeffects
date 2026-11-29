@@ -313,15 +313,37 @@ def dashboard():
 def nails_dashboard():
     """
     Vista administrativa de Sianeffects Nails.
-    Lista los salones (negocios), su estado de suscripción y el personal asignado.
+    Lista los salones (negocios) agrupando por cada uno su suscripción,
+    métricas de uso (clientas, citas, ventas) y su personal.
+
+    Query params:
+      q       → búsqueda por salón, slug, dueña o correo
+      estado  → all | active | expiring (vence en ≤7 días) | expired
+      orden   → recent | expiry | name | activity
+      export  → csv (descarga el listado filtrado)
     """
     search_query = request.args.get('q', '').strip()
+    estado = request.args.get('estado', 'all')
+    if estado not in {'all', 'active', 'expiring', 'expired'}:
+        estado = 'all'
+    orden = request.args.get('orden', 'recent')
+    if orden not in {'recent', 'expiry', 'name', 'activity'}:
+        orden = 'recent'
+
+    # Expresiones reutilizables (zona Monterrey, vence a las 23:59:59)
+    now_mty = "(NOW() AT TIME ZONE 'America/Monterrey')"
+    expired_sql = (
+        f"(b.subscription_expires_at IS NULL OR {now_mty} > (b.subscription_expires_at + TIME '23:59:59'))"
+    )
+    expiring_sql = (
+        f"(NOT {expired_sql} AND b.subscription_expires_at <= ({now_mty})::date + 7)"
+    )
 
     conn = get_db()
     cursor = conn.cursor()
 
     try:
-        # 1. Construir filtros de búsqueda
+        # 1. Filtro de búsqueda (aplica a KPIs de los chips y al listado)
         where_sql = "WHERE b.is_active = TRUE"
         params = []
 
@@ -337,44 +359,118 @@ def nails_dashboard():
             """
             params.extend([like, like, like, like])
 
-        # 2. Consultar Estadísticas Generales
+        # 2. Conteos por estado (para los chips de filtro)
         cursor.execute(
             f"""
-            SELECT 
+            SELECT
                 COUNT(*) AS salons_count,
-                COUNT(*) FILTER (
-                    WHERE b.subscription_expires_at IS NOT NULL 
-                      AND (NOW() AT TIME ZONE 'America/Monterrey') <= (b.subscription_expires_at + TIME '23:59:59')
-                ) AS active_count,
-                COUNT(*) FILTER (
-                    WHERE b.subscription_expires_at IS NULL 
-                       OR (NOW() AT TIME ZONE 'America/Monterrey') > (b.subscription_expires_at + TIME '23:59:59')
-                ) AS expired_count
+                COUNT(*) FILTER (WHERE NOT {expired_sql}) AS active_count,
+                COUNT(*) FILTER (WHERE {expiring_sql}) AS expiring_count,
+                COUNT(*) FILTER (WHERE {expired_sql}) AS expired_count
             FROM nails_businesses b
             LEFT JOIN usuarios u ON b.user_id = u.id
             {where_sql}
             """,
             params
         )
-        stats = cursor.fetchone()
+        stats = dict(cursor.fetchone())
 
-        # 3. Consultar la lista de Salones
+        # 3. KPIs globales de la plataforma (sin filtro de búsqueda)
+        cursor.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM nails_staff st
+                   JOIN nails_businesses b ON b.id = st.business_id AND b.is_active
+                  WHERE st.is_active) AS staff_total,
+                (SELECT COUNT(*) FROM nails_clients c
+                   JOIN nails_businesses b ON b.id = c.business_id AND b.is_active
+                  WHERE c.is_active) AS clients_total,
+                (SELECT COUNT(*) FROM nails_appointments a
+                   JOIN nails_businesses b ON b.id = a.business_id AND b.is_active
+                  WHERE a.start_time >= NOW() - INTERVAL '30 days'
+                    AND a.start_time < NOW()
+                    AND a.status <> 'cancelada') AS appts_30d,
+                (SELECT COALESCE(SUM(s.total), 0) FROM nails_sales s
+                   JOIN nails_businesses b ON b.id = s.business_id AND b.is_active
+                  WHERE s.created_at >= NOW() - INTERVAL '30 days'
+                    AND s.status <> 'cancelada') AS sales_30d
+            """
+        )
+        stats.update(dict(cursor.fetchone()))
+
+        # 4. Filtro de estado + orden del listado
+        list_where = where_sql
+        if estado == 'active':
+            list_where += f" AND NOT {expired_sql}"
+        elif estado == 'expiring':
+            list_where += f" AND {expiring_sql}"
+        elif estado == 'expired':
+            list_where += f" AND {expired_sql}"
+
+        order_sql = {
+            'recent': "b.created_at DESC",
+            'expiry': "b.subscription_expires_at ASC NULLS FIRST, b.name ASC",
+            'name': "LOWER(b.name) ASC",
+            'activity': "last_activity DESC NULLS LAST, b.name ASC",
+        }[orden]
+
         cursor.execute(
             f"""
-            SELECT 
+            SELECT
                 b.id,
                 b.name,
                 b.slug,
+                b.logo_url,
+                b.primary_color,
+                b.whatsapp,
+                b.instagram,
+                b.join_code,
+                b.created_at,
                 b.subscription_expires_at,
-                (b.subscription_expires_at IS NULL OR 
-                 (NOW() AT TIME ZONE 'America/Monterrey') > (b.subscription_expires_at + TIME '23:59:59')) AS is_expired,
+                {expired_sql} AS is_expired,
+                {expiring_sql} AS is_expiring,
+                (b.subscription_expires_at - ({now_mty})::date) AS days_left,
                 u.id AS owner_user_id,
-                COALESCE(u.username, u.company_name, u.email, 'Sin dueña') AS owner_name
+                u.email AS owner_email,
+                COALESCE(u.username, u.company_name, u.email, 'Sin dueña') AS owner_name,
+                COALESCE(cl.clients_count, 0) AS clients_count,
+                COALESCE(ap.appts_30d, 0) AS appts_30d,
+                COALESCE(ap.appts_upcoming, 0) AS appts_upcoming,
+                COALESCE(sa.sales_30d, 0) AS sales_30d,
+                GREATEST(ap.last_appt, sa.last_sale, cl.last_client) AS last_activity
             FROM nails_businesses b
             LEFT JOIN usuarios u ON b.user_id = u.id
-            {where_sql}
-            ORDER BY b.created_at DESC
-            LIMIT 100
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*) FILTER (WHERE c.is_active) AS clients_count,
+                       MAX(c.created_at) AS last_client
+                FROM nails_clients c WHERE c.business_id = b.id
+            ) cl ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE a.start_time >= NOW() - INTERVAL '30 days'
+                          AND a.start_time < NOW()
+                          AND a.status <> 'cancelada'
+                    ) AS appts_30d,
+                    COUNT(*) FILTER (
+                        WHERE a.start_time >= NOW()
+                          AND a.status IN ('pendiente', 'confirmada')
+                    ) AS appts_upcoming,
+                    MAX(a.created_at) AS last_appt
+                FROM nails_appointments a WHERE a.business_id = b.id
+            ) ap ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT
+                    SUM(s.total) FILTER (
+                        WHERE s.created_at >= NOW() - INTERVAL '30 days'
+                          AND s.status <> 'cancelada'
+                    ) AS sales_30d,
+                    MAX(s.created_at) AS last_sale
+                FROM nails_sales s WHERE s.business_id = b.id
+            ) sa ON TRUE
+            {list_where}
+            ORDER BY {order_sql}
+            LIMIT 200
             """,
             params
         )
@@ -383,61 +479,81 @@ def nails_dashboard():
         salones = []
         if salones_db:
             business_ids = [s['id'] for s in salones_db]
-            
-            # 4. Obtener el Staff de todos los salones consultados
+
+            # 5. Staff de todos los salones consultados
             cursor.execute(
                 """
-                SELECT id, business_id, name, email, role, is_active
+                SELECT id, business_id, user_id, name, email, phone, role, color, is_active
                 FROM nails_staff
                 WHERE business_id = ANY(%s)
-                ORDER BY 
+                ORDER BY
+                    is_active DESC,
                     CASE role WHEN 'owner' THEN 1 WHEN 'admin' THEN 2 WHEN 'reception' THEN 3 ELSE 4 END,
                     name ASC
                 """,
                 (business_ids,)
             )
-            staff_db = cursor.fetchall()
-
-            # Agrupar el staff por business_id
             staff_por_salon = {}
-            for st in staff_db:
-                bid = st['business_id']
-                if bid not in staff_por_salon:
-                    staff_por_salon[bid] = []
-                
-                role_label = {
-                    'owner': 'Jefa',
-                    'admin': 'Admin',
-                    'staff': 'Técnica',
-                    'reception': 'Recepción'
-                }.get(st['role'], 'Staff')
-                
-                staff_por_salon[bid].append({
+            for st in cursor.fetchall():
+                staff_por_salon.setdefault(st['business_id'], []).append({
                     'id': st['id'],
-                    'name': st['name'],
+                    'user_id': st['user_id'],
+                    'name': st['name'] or '?',
                     'email': st['email'] or 'Sin correo',
+                    'phone': st['phone'],
                     'role': st['role'],
-                    'role_label': role_label,
-                    'is_active': st['is_active']
+                    'color': st['color'] or '#d946ef',
+                    'is_active': st['is_active'],
                 })
 
-            # 5. Formatear los datos para enviarlos al HTML
+            # 6. Formatear para el HTML
             for s in salones_db:
-                salon_dict = dict(s)
-                if salon_dict['subscription_expires_at']:
-                    # Lo convertimos a string para mostrarlo en el frontend y en el input type="date"
-                    salon_dict['subscription_expires_at'] = salon_dict['subscription_expires_at'].strftime('%Y-%m-%d')
-                else:
-                    salon_dict['subscription_expires_at'] = ""
-                
-                salon_dict['staff'] = staff_por_salon.get(s['id'], [])
-                salones.append(salon_dict)
+                d = dict(s)
+                exp = d['subscription_expires_at']
+                d['subscription_expires_at'] = exp.strftime('%Y-%m-%d') if exp else ""
+                d['expires_label'] = exp.strftime('%d/%m/%Y') if exp else ""
+                d['created_label'] = d['created_at'].strftime('%d/%m/%Y') if d['created_at'] else ""
+                d['last_activity_label'] = (
+                    utc_to_local(d['last_activity']).strftime('%d/%m/%Y') if d['last_activity'] else ""
+                )
+                d['sales_30d'] = float(d['sales_30d'] or 0)
+                d['staff'] = staff_por_salon.get(s['id'], [])
+                d['staff_active'] = sum(1 for m in d['staff'] if m['is_active'])
+                salones.append(d)
+
+        # 7. Exportar CSV del listado filtrado
+        if request.args.get('export') == 'csv':
+            out = StringIO()
+            w = csv.writer(out)
+            w.writerow([
+                'ID', 'Salón', 'Slug', 'Dueña', 'Correo dueña', 'WhatsApp',
+                'Estado', 'Vence', 'Días restantes', 'Personal activo',
+                'Clientas', 'Citas 30d', 'Próximas citas', 'Ventas 30d',
+                'Última actividad', 'Alta',
+            ])
+            for d in salones:
+                w.writerow([
+                    d['id'], d['name'], d['slug'], d['owner_name'], d['owner_email'] or '',
+                    d['whatsapp'] or '',
+                    'Vencida' if d['is_expired'] else ('Por vencer' if d['is_expiring'] else 'Activa'),
+                    d['expires_label'], d['days_left'] if d['days_left'] is not None else '',
+                    d['staff_active'], d['clients_count'], d['appts_30d'], d['appts_upcoming'],
+                    f"{d['sales_30d']:.2f}", d['last_activity_label'], d['created_label'],
+                ])
+            filename = f"salones_nails_{datetime.now().strftime('%Y%m%d')}.csv"
+            return Response(
+                '\ufeff' + out.getvalue(),
+                mimetype='text/csv; charset=utf-8',
+                headers={'Content-Disposition': f'attachment; filename={filename}'},
+            )
 
         return render_template(
             'admin_nails.html',
             stats=stats,
             salones=salones,
             search_query=search_query,
+            estado_sel=estado,
+            orden_sel=orden,
         )
 
     except Exception as e:
@@ -448,6 +564,159 @@ def nails_dashboard():
     finally:
         cursor.close()
         conn.close()
+
+
+@admin_bp.route('/nails/staff-estado', methods=['POST'])
+@admin_required
+def nails_toggle_staff():
+    """Activa o desactiva a una persona del personal de un salón (sin borrarla)."""
+    staff_id = request.form.get('staff_id', type=int)
+    activar = request.form.get('activar') == '1'
+    back = request.form.get('next') or url_for('admin.nails_dashboard')
+    if not back.startswith('/') or back.startswith('//'):
+        back = url_for('admin.nails_dashboard')
+
+    if not staff_id:
+        flash("Datos inválidos.", "warning")
+        return redirect(back)
+
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT business_id, name, role, is_active FROM nails_staff WHERE id = %s",
+            (staff_id,)
+        )
+        st = cursor.fetchone()
+        if not st:
+            flash("No se encontró a esa persona.", "warning")
+            return redirect(back)
+
+        # No dejar al salón sin una Jefa activa
+        if not activar and st['role'] == 'owner' and st['is_active']:
+            cursor.execute(
+                """
+                SELECT COUNT(*) AS n FROM nails_staff
+                WHERE business_id = %s AND role = 'owner' AND is_active = TRUE
+                """,
+                (st['business_id'],)
+            )
+            if cursor.fetchone()['n'] <= 1:
+                flash("No puedes desactivar a la única Jefa activa del salón.", "danger")
+                return redirect(back)
+
+        cursor.execute(
+            "UPDATE nails_staff SET is_active = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            (activar, staff_id)
+        )
+        cursor.execute(
+            """
+            INSERT INTO logs_actividad (user_id, accion, modulo, detalle)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                session.get('user_id'),
+                "Activó staff Nails" if activar else "Desactivó staff Nails",
+                "Admin Nails",
+                f"Staff Nails #{staff_id} ({st['name']}) {'activado' if activar else 'desactivado'}",
+            )
+        )
+        conn.commit()
+        flash(f"{st['name']} fue {'activada' if activar else 'desactivada'}.", "success")
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"ADMIN_NAILS_STAFF_TOGGLE_ERROR: {e}")
+        flash("No se pudo actualizar el estado del personal.", "danger")
+    finally:
+        cursor.close()
+        conn.close()
+
+    return redirect(back)
+
+
+@admin_bp.route('/nails/cambiar-password', methods=['POST'])
+@admin_required
+def nails_cambiar_password():
+    """
+    Cambia la contraseña de la cuenta (usuarios) vinculada a una persona del
+    personal Nails. Valida longitud y confirmación, no permite que un admin
+    normal cambie la contraseña de otro admin/superadmin, invalida links de
+    recuperación pendientes y deja registro en la bitácora.
+    """
+    staff_id = request.form.get('staff_id', type=int)
+    new_pass = request.form.get('new_password', '')
+    confirm = request.form.get('confirm_password', '')
+    back = request.form.get('next') or url_for('admin.nails_dashboard')
+    if not back.startswith('/') or back.startswith('//'):
+        back = url_for('admin.nails_dashboard')
+
+    admin_id = session.get('user_id')
+    admin_role = session.get('role', 0)
+
+    if not staff_id:
+        flash("Datos inválidos.", "warning")
+        return redirect(back)
+    if len(new_pass) < 6:
+        flash("La contraseña debe tener al menos 6 caracteres.", "warning")
+        return redirect(back)
+    if new_pass != confirm:
+        flash("Las contraseñas no coinciden.", "warning")
+        return redirect(back)
+
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT st.name, st.user_id, u.username, u.role AS user_role
+            FROM nails_staff st
+            LEFT JOIN usuarios u ON u.id = st.user_id
+            WHERE st.id = %s
+            """,
+            (staff_id,)
+        )
+        st = cursor.fetchone()
+        if not st or not st['user_id'] or st['username'] is None:
+            flash("Esa persona no tiene una cuenta de acceso vinculada.", "warning")
+            return redirect(back)
+
+        if (st['user_role'] or 0) >= 1 and admin_role < 2 and st['user_id'] != admin_id:
+            flash("Solo un Superadmin puede cambiar la contraseña de otro administrador.", "danger")
+            return redirect(back)
+
+        hashed_pw = generate_password_hash(new_pass, method='pbkdf2:sha256')
+        cursor.execute("UPDATE usuarios SET password = %s WHERE id = %s", (hashed_pw, st['user_id']))
+        cursor.execute(
+            "UPDATE password_resets SET used = TRUE WHERE user_id = %s AND used = FALSE",
+            (st['user_id'],)
+        )
+        cursor.execute(
+            """
+            INSERT INTO logs_actividad (user_id, accion, modulo, detalle)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                admin_id,
+                "Cambió contraseña usuario Nails",
+                "Admin Nails",
+                f"Contraseña de '{st['username']}' (usuario #{st['user_id']}, staff #{staff_id}) actualizada",
+            )
+        )
+        conn.commit()
+        current_app.logger.info(
+            f"NAILS_PASSWORD_CHANGE: Admin ID:{admin_id} cambió la contraseña de "
+            f"'{st['username']}' (ID:{st['user_id']})."
+        )
+        flash(f"Contraseña de {st['name']} actualizada.", "success")
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"NAILS_PASSWORD_CHANGE_ERROR: Admin ID:{admin_id} → {e}")
+        flash("No se pudo cambiar la contraseña.", "danger")
+    finally:
+        cursor.close()
+        conn.close()
+
+    return redirect(back)
 
 
 @admin_bp.route('/nails/cambiar-modulo', methods=['POST'])
