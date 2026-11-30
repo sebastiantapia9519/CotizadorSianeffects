@@ -31,6 +31,7 @@ from services.account_service import (
 )
 from services.cotizador_service import CotizacionError, calcular_precio_producto, guardar_venta_core
 from services import inventario_service as inv
+from services import logistica_service as logistica
 from utils.datetime_utils import now_utc
 
 api_v1_bp = Blueprint('api_v1', __name__)
@@ -233,6 +234,229 @@ def login():
         conn.close()
 
 
+# =============================================================================
+# Registro desde la app (mismo flujo que /registro de la web: cuenta + código por correo)
+# =============================================================================
+
+MAX_REGISTROS_POR_HORA = 5
+MAX_INTENTOS_CODIGO = 5
+
+
+def _contar_logs(cursor, accion, detalle, minutos):
+    cursor.execute("""
+        SELECT COUNT(*) AS n FROM logs_actividad
+        WHERE accion = %s AND modulo = 'Acceso' AND detalle = %s AND created_at > %s
+    """, (accion, detalle, now_utc() - timedelta(minutes=minutos)))
+    return cursor.fetchone()['n']
+
+
+def _enviar_codigo(cursor, user_id, email):
+    from utils.auth_utils import generate_verification_code
+    cursor.execute("UPDATE auth_codes SET used = TRUE WHERE email = %s AND COALESCE(purpose, 'verify_email') = 'verify_email'",
+                   (email,))
+    codigo = generate_verification_code()
+    cursor.execute("""
+        INSERT INTO auth_codes (user_id, email, code, expires_at, purpose)
+        VALUES (%s, %s, %s, %s, 'verify_email')
+    """, (user_id, email, codigo, now_utc() + timedelta(minutes=10)))
+    return codigo
+
+
+def _mandar_correo_codigo(email, codigo, nombre=None, negocio=None):
+    from services.mail_service import enviar_correo_sian
+    try:
+        enviar_correo_sian(subject="Verifica tu cuenta - Sianeffects", recipient=email, template="auth_code",
+                           sender_alias="accounts", code=codigo, nombre=nombre, salon=negocio)
+    except Exception as e:
+        current_app.logger.error(f"API_REGISTRO_MAIL_ERROR: {email} - {e}")
+
+
+@api_v1_bp.route('/auth/registro', methods=['POST'])
+def registro():
+    """Body: {"username", "email", "password", "company_name", "telefono"?, "codigo_embajadora"?, "acepta_terminos": true}
+    Crea la cuenta con la prueba gratis y manda un código de 6 dígitos al correo."""
+    import re
+    from werkzeug.security import generate_password_hash
+    from utils.email_validators import is_disposable_email
+    from utils.module_activation import ensure_user_module
+
+    data = request.get_json(silent=True) or {}
+    username = (data.get('username') or '').strip().lower()[:50]
+    email = (data.get('email') or '').strip().lower()[:150]
+    password = data.get('password') or ''
+    negocio = (data.get('company_name') or '').strip()[:100] or 'Mi Negocio'
+    telefono = re.sub(r'\D', '', data.get('telefono') or '')[:15]
+    codigo_emb = (data.get('codigo_embajadora') or '').strip().upper()[:30]
+
+    if not username or len(username) < 3:
+        return _error('Escribe un nombre de usuario (mínimo 3 letras).')
+    if not re.match(r"[^@\s]+@[^@\s]+\.[^@\s]+$", email) or is_disposable_email(email):
+        return _error('Usa un correo electrónico real y válido.')
+    if len(password) < 6:
+        return _error('La contraseña debe tener al menos 6 caracteres.')
+    if telefono and len(telefono) < 10:
+        return _error('El teléfono debe tener al menos 10 dígitos.')
+    if not data.get('acepta_terminos'):
+        return _error('Debes aceptar los términos y el aviso de privacidad.')
+
+    ip = _ip_cliente()
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        if _contar_logs(cursor, 'Registro desde app', ip, 60) >= MAX_REGISTROS_POR_HORA:
+            return _error('Demasiados registros desde esta red. Intenta más tarde.', 429, 'RATE_LIMIT')
+
+        cursor.execute('SELECT id, verificado FROM usuarios WHERE LOWER(email) = %s', (email,))
+        existente = cursor.fetchone()
+        if existente:
+            if not existente['verificado']:
+                return _error('Ese correo ya se registró pero falta verificarlo.', 409, 'EMAIL_NO_VERIFICADO')
+            return _error('Ese correo ya tiene una cuenta Sianeffects. Inicia sesión.', 409, 'EMAIL_EXISTE')
+
+        ambassador_id = None
+        if codigo_emb:
+            cursor.execute("SELECT id FROM ambassadors WHERE UPPER(code) = %s AND status = 'active' LIMIT 1",
+                           (codigo_emb,))
+            emb = cursor.fetchone()
+            if not emb:
+                return _error('El código de embajadora no existe o no está activo.')
+            ambassador_id = emb['id']
+
+        from routes.auth import _trial_days
+        ahora = now_utc()
+        cursor.execute("""
+            INSERT INTO usuarios (username, email, password, telefono, company_name, role, subscription_end,
+                                  created_at, last_login, terms_accepted, origen_registro, verificado,
+                                  estado_suscripcion, plan_type)
+            VALUES (%s, %s, %s, %s, %s, 0, %s, %s, %s, TRUE, 'app_ios', FALSE, 'Trial', 'Free')
+            RETURNING id
+        """, (username, email, generate_password_hash(password), telefono, negocio,
+              ahora + timedelta(days=_trial_days()), ahora, ahora))
+        user_id = cursor.fetchone()['id']
+        ensure_user_module(user_id, 'cotizador', status='trial', plan_type='Free', cursor=cursor)
+        if ambassador_id:
+            cursor.execute("INSERT INTO ambassador_referrals (ambassador_id, referred_user_id) VALUES (%s, %s)",
+                           (ambassador_id, user_id))
+        cursor.execute("""
+            INSERT INTO configuracion (user_id, margen_ganancia, porcentaje_gastos_operativos,
+                                       inventario_activo, ticket_bw, nombre_empresa)
+            VALUES (%s, 100, 0, FALSE, FALSE, %s)
+        """, (user_id, negocio))
+        cursor.execute("""
+            INSERT INTO shipping_configs (user_id, local_base_rate, local_km_rate, safety_margin_percent)
+            VALUES (%s, 35.00, 8.00, 10)
+        """, (user_id,))
+        cursor.execute("INSERT INTO logs_actividad (user_id, accion, modulo, detalle) VALUES (%s, 'Registro desde app', 'Acceso', %s)",
+                       (user_id, ip))
+        codigo = _enviar_codigo(cursor, user_id, email)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"API_REGISTRO_ERROR: {email} - {e}")
+        return _error('No se pudo crear la cuenta. Intenta de nuevo.', 500)
+    finally:
+        cursor.close()
+        conn.close()
+
+    _mandar_correo_codigo(email, codigo, username, negocio)
+    current_app.logger.info(f"API_REGISTRO_OK: usuario {user_id} desde la app")
+    return jsonify({'ok': True, 'email': email}), 201
+
+
+@api_v1_bp.route('/auth/verificar', methods=['POST'])
+def verificar_email():
+    """Body: {"email", "codigo", "dispositivo"?}. Si el código es correcto activa la cuenta y regresa un token."""
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip().lower()
+    codigo = (data.get('codigo') or '').strip()
+    dispositivo = (data.get('dispositivo') or 'iPhone')[:100]
+    if not email or not codigo:
+        return _error('Escribe el código que te llegó por correo.')
+
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        _asegurar_tabla_tokens(cursor)
+        # Un código de 6 dígitos se podría adivinar: máximo 5 intentos fallidos cada 10 minutos
+        if _contar_logs(cursor, 'Código de verificación incorrecto', email, 10) >= MAX_INTENTOS_CODIGO:
+            return _error('Demasiados intentos. Pide un código nuevo en unos minutos.', 429, 'RATE_LIMIT')
+
+        cursor.execute("""
+            SELECT * FROM auth_codes
+            WHERE email = %s AND code = %s AND COALESCE(purpose, 'verify_email') = 'verify_email'
+              AND used = FALSE AND expires_at > %s
+            ORDER BY created_at DESC LIMIT 1
+        """, (email, codigo, now_utc()))
+        registro_codigo = cursor.fetchone()
+        if not registro_codigo:
+            cursor.execute("INSERT INTO logs_actividad (user_id, accion, modulo, detalle) VALUES (NULL, 'Código de verificación incorrecto', 'Acceso', %s)",
+                           (email,))
+            conn.commit()
+            return _error('Código incorrecto o vencido. Pide uno nuevo.', 400, 'CODIGO_INVALIDO')
+
+        cursor.execute('UPDATE auth_codes SET used = TRUE WHERE id = %s', (registro_codigo['id'],))
+        cursor.execute('UPDATE usuarios SET verificado = TRUE, last_login = %s WHERE id = %s RETURNING *',
+                       (now_utc(), registro_codigo['user_id']))
+        user = cursor.fetchone()
+        cursor.execute("DELETE FROM auth_codes WHERE email = %s AND used = TRUE AND COALESCE(purpose, 'verify_email') = 'verify_email'",
+                       (email,))
+        token = secrets.token_urlsafe(32)
+        expira = now_utc() + timedelta(days=TOKEN_DIAS_VIGENCIA)
+        cursor.execute("INSERT INTO api_tokens (user_id, token_hash, dispositivo, expires_at) VALUES (%s, %s, %s, %s)",
+                       (user['id'], _hash_token(token), dispositivo, expira))
+        cursor.execute("INSERT INTO logs_actividad (user_id, accion, modulo) VALUES (%s, 'Email verificado desde la app', 'Seguridad')",
+                       (user['id'],))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"API_VERIFICAR_ERROR: {email} - {e}")
+        return _error('No se pudo verificar. Intenta de nuevo.', 500)
+    finally:
+        cursor.close()
+        conn.close()
+
+    try:
+        from services.mail_service import enviar_correo_sian
+        enviar_correo_sian(subject="¡Bienvenido/a a Sianeffects!", recipient=email, template="bienvenida",
+                           sender_alias="hola", nombre=user['username'], salon=user.get('company_name'))
+    except Exception as e:
+        current_app.logger.warning(f"API_BIENVENIDA_MAIL_ERROR: {e}")
+    return jsonify({'token': token, 'expira': expira.isoformat(), 'usuario': _usuario_json(user)})
+
+
+@api_v1_bp.route('/auth/reenviar-codigo', methods=['POST'])
+def reenviar_codigo():
+    """Body: {"email"}. Responde igual exista o no la cuenta (no revela qué correos están registrados)."""
+    email = ((request.get_json(silent=True) or {}).get('email') or '').strip().lower()
+    if not email:
+        return _error('Escribe tu correo.')
+    conn = get_db()
+    cursor = conn.cursor()
+    codigo = user = None
+    try:
+        cursor.execute("""
+            SELECT 1 FROM auth_codes WHERE email = %s AND created_at > %s
+              AND COALESCE(purpose, 'verify_email') = 'verify_email'
+        """, (email, now_utc() - timedelta(minutes=1)))
+        if cursor.fetchone():
+            return _error('Espera un minuto antes de pedir otro código.', 429, 'RATE_LIMIT')
+        cursor.execute("SELECT id, username, company_name, verificado FROM usuarios WHERE LOWER(email) = %s", (email,))
+        user = cursor.fetchone()
+        if user and not user['verificado']:
+            codigo = _enviar_codigo(cursor, user['id'], email)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"API_REENVIAR_ERROR: {email} - {e}")
+        return _error('No se pudo reenviar el código. Intenta de nuevo.', 500)
+    finally:
+        cursor.close()
+        conn.close()
+    if codigo:
+        _mandar_correo_codigo(email, codigo, user['username'], user['company_name'])
+    return jsonify({'ok': True})
+
+
 @api_v1_bp.route('/auth/logout', methods=['POST'])
 @api_auth_required
 def logout():
@@ -422,6 +646,11 @@ def detalle_cotizacion(venta_id):
             return _error('Cotización no encontrada.', 404)
         cursor.execute("SELECT * FROM venta_detalles WHERE venta_id = %s ORDER BY id", (venta_id,))
         items = cursor.fetchall()
+        cursor.execute("""
+            SELECT nombre_empresa, slogan, website, notas_ticket, icono_empresa, logo_empresa, ticket_bw
+            FROM configuracion WHERE user_id = %s
+        """, (g.api_user['id'],))
+        conf = cursor.fetchone() or {}
     finally:
         cursor.close()
         conn.close()
@@ -433,6 +662,8 @@ def detalle_cotizacion(venta_id):
             return []
 
     tax_engine = v.get('tax_engine') or 'none'
+    from routes.main import procesar_fila_fechas
+    fechas = procesar_fila_fechas(v) or {}
     return jsonify({
         'id': v['id'], 'cliente': v['cliente'], 'cliente_id': v.get('cliente_id'),
         'fecha': _fecha(v['fecha']), 'vence': _fecha(v.get('fecha_vencimiento')),
@@ -445,6 +676,19 @@ def detalle_cotizacion(venta_id):
         'saldo_pendiente': _num(v['saldo_pendiente']),
         # Página pública del ticket para compartir por WhatsApp
         'ticket_url': request.host_url.rstrip('/') + f"/ticket/{v['id']}",
+        # Lo que pinta /ticket/<id> (templates/ticket.html), para que la app lo dibuje igual
+        'ticket': {
+            'fecha': fechas.get('fecha') or '',
+            'vence': fechas.get('fecha_vencimiento') or '',
+            'impuesto_nombre': v.get('tax_engine') if tax_engine != 'none' else 'Impuestos',
+            'negocio': conf.get('nombre_empresa') or 'Mi Negocio',
+            'slogan': conf.get('slogan') or '',
+            'website': conf.get('website') or '',
+            'notas': conf.get('notas_ticket') or '',
+            'icono': conf.get('icono_empresa') or '',
+            'logo_url': conf.get('logo_empresa') or '',
+            'blanco_y_negro': bool(conf.get('ticket_bw')),
+        },
         'items': [{
             'concepto': it['concepto'], 'cantidad': _num(it['cantidad']),
             'precio_unitario': _num(it['precio_unitario']), 'costo_unitario': _num(it['costo_unitario']),
@@ -637,6 +881,95 @@ def recetas_actualizar(receta_id):
 @api_pro_required
 def recetas_eliminar(receta_id):
     return _ejecutar(inv.eliminar_receta, receta_id)
+
+
+# =============================================================================
+# Logística y envíos
+# =============================================================================
+
+@api_v1_bp.route('/logistica', methods=['GET'])
+@api_auth_required
+def logistica_leer():
+    return _ejecutar(logistica.obtener, escribir=False)
+
+
+@api_v1_bp.route('/logistica', methods=['PUT'])
+@api_auth_required
+@api_pro_required
+def logistica_guardar():
+    return _ejecutar(logistica.guardar_base, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/logistica/zonas', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def logistica_crear_zona():
+    return _ejecutar(logistica.crear_zona, request.get_json(silent=True) or {}, status_ok=201)
+
+
+@api_v1_bp.route('/logistica/zonas/<int:zona_id>', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def logistica_eliminar_zona(zona_id):
+    return _ejecutar(logistica.eliminar_zona, zona_id)
+
+
+@api_v1_bp.route('/logistica/zonas/<int:zona_id>/tarifas', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def logistica_crear_tarifa(zona_id):
+    return _ejecutar(logistica.crear_tarifa, zona_id, request.get_json(silent=True) or {}, status_ok=201)
+
+
+@api_v1_bp.route('/logistica/tarifas/<int:tarifa_id>', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def logistica_eliminar_tarifa(tarifa_id):
+    return _ejecutar(logistica.eliminar_tarifa, tarifa_id)
+
+
+@api_v1_bp.route('/envios/cotizar', methods=['POST'])
+@api_auth_required
+def envios_cotizar():
+    """Body local: {"tipo": "local", "lat", "lng"}. Nacional: {"tipo": "nacional", "peso", "largo", "ancho", "alto", "estado"}.
+    Misma lógica que /api/cotizar-envio de la web (services/shipping_service.py)."""
+    from services.shipping_service import ShippingService
+    data = request.get_json(silent=True) or {}
+    servicio = ShippingService(g.api_user['id'])
+    try:
+        if data.get('tipo') == 'local':
+            if data.get('lat') is None or data.get('lng') is None:
+                return _error('Elige en el mapa a dónde va el envío.')
+            resultado = servicio.cotizar_local(data['lat'], data['lng'])
+        else:
+            faltan = [k for k in ('peso', 'largo', 'ancho', 'alto', 'estado') if data.get(k) in (None, '')]
+            if faltan:
+                return _error('Escribe el peso, las medidas y el estado destino.')
+            resultado = servicio.cotizar_nacional(data['peso'], data['largo'], data['ancho'], data['alto'], data['estado'])
+    except Exception as e:
+        current_app.logger.error(f"API_ENVIO_ERROR: usuario {g.api_user['id']} - {e}")
+        return _error('No se pudo cotizar el envío. Intenta de nuevo.', 500)
+    if resultado.get('error'):
+        return _error(resultado['error'], 400)
+    return jsonify(resultado)
+
+
+@api_v1_bp.route('/envios/resolver', methods=['POST'])
+@api_auth_required
+def envios_resolver():
+    """Convierte un link de Google Maps que pegaron en coordenadas. Body: {"url"}"""
+    from services.shipping_service import resolver_ubicacion
+    url = ((request.get_json(silent=True) or {}).get('url') or '').strip()[:1000]
+    if not logistica.es_link_de_mapas(url):
+        return _error('Pega un link de Google Maps o Apple Maps.')
+    try:
+        r = resolver_ubicacion(url)
+    except Exception as e:
+        current_app.logger.warning(f"API_RESOLVER_ERROR: {e}")
+        r = {}
+    if not r.get('success'):
+        return _error('No pudimos leer la ubicación de ese link. Búscala en el mapa.', 400)
+    return jsonify({'lat': r['lat'], 'lng': r['lng'], 'direccion': r.get('address') or ''})
 
 
 # =============================================================================

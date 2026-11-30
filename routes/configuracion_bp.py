@@ -816,7 +816,8 @@ def eliminar_zona():
         
     try:
         zone_id = int(raw_zone_id)
-        cursor.execute("DELETE FROM shipping_rates WHERE zone_id=%s", (zone_id,))
+        # Solo borra tarifas de zonas propias
+        cursor.execute("DELETE FROM shipping_rates WHERE zone_id=%s AND zone_id IN (SELECT id FROM shipping_zones WHERE user_id=%s)", (zone_id, uid))
         cursor.execute("DELETE FROM shipping_zones WHERE id=%s AND user_id=%s", (zone_id, uid))
         conn.commit()
         current_app.logger.info(f"SHIPPING_ZONE_DELETE: Usuario '{u_name}' (ID: {uid}) borro zona ID {zone_id}.")
@@ -853,6 +854,12 @@ def crear_tarifa():
         peso = float(request.form.get('max_weight') or 0)
         precio = float(request.form.get('price') or 0)
         
+        cursor.execute("SELECT 1 FROM shipping_zones WHERE id=%s AND user_id=%s", (zone_id, uid))
+        if not cursor.fetchone():
+            if es_ajax: return jsonify({"error": "Zona no encontrada."}), 404
+            flash("Zona no encontrada.", "danger")
+            return redirect(url_for('configuracion.configuracion') + '#list-envios')
+
         cursor.execute("INSERT INTO shipping_rates (zone_id, max_weight_kg, price) VALUES (%s, %s, %s)",
                      (zone_id, peso, precio))
         conn.commit()
@@ -890,7 +897,7 @@ def eliminar_tarifa():
         
     try:
         rate_id = int(raw_rate_id) 
-        cursor.execute("DELETE FROM shipping_rates WHERE id=%s", (rate_id,))
+        cursor.execute("DELETE FROM shipping_rates WHERE id=%s AND zone_id IN (SELECT id FROM shipping_zones WHERE user_id=%s)", (rate_id, uid))
         conn.commit()
         current_app.logger.info(f"SHIPPING_RATE_DELETE: Usuario '{u_name}' (ID: {uid}) elimino tarifa ID {rate_id}.")
         
