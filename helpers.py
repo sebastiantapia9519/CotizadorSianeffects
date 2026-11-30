@@ -15,6 +15,41 @@ import pytz
 # DECORADORES DE PROTECCIÓN (Sincronización en tiempo real)
 # ========================================================
 
+def calcular_acceso_pro(user):
+    """
+    Decide si el usuario tiene acceso PRO hoy. Devuelve (es_pro, en_dia_de_gracia).
+    user necesita: role, subscription_end, estado_suscripcion.
+    Lo usan login_required (web) y la API de la app.
+    """
+    if user['role'] >= 1:
+        return True, False
+
+    # --- LÓGICA DE DÍAS CALENDARIO ---
+    f_end = user['subscription_end']
+    estado = (user.get('estado_suscripcion') or '').strip().lower()
+
+    tz_mx = pytz.timezone('America/Mexico_City')
+    hoy_mx = datetime.now(tz_mx).date()
+
+    # Permite la entrada si es Trial o Activo, y la fecha aún no pasa
+    if f_end and estado in ['trial', 'activo']:
+        # Normalizamos el fin de suscripción a solo FECHA
+        if isinstance(f_end, str):
+            fecha_vence_mx = datetime.strptime(f_end[:10], '%Y-%m-%d').date()
+        else:
+            fecha_vence_mx = f_end.date() if hasattr(f_end, 'date') else f_end
+
+        # Todo el día siguiente es de gracia
+        dia_gracia = fecha_vence_mx + timedelta(days=1)
+
+        if hoy_mx <= fecha_vence_mx:
+            return True, False
+        if hoy_mx == dia_gracia:
+            return True, True
+
+    return False, False
+
+
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
@@ -41,39 +76,12 @@ def login_required(f):
 
         session['role'] = user['role']
 
-        # Regla Admin: Si es Admin en DB, es PRO en sesión
-        if user['role'] >= 1:
-            session['is_pro_active'] = True
+        es_pro, gracia = calcular_acceso_pro(user)
+        session['is_pro_active'] = es_pro
+        if gracia:
+            session['grace_period'] = True
+        else:
             session.pop('grace_period', None)
-            return f(*args, **kwargs)
-
-        # --- LÓGICA DE DÍAS CALENDARIO ---
-        f_end = user['subscription_end']
-        estado = (user.get('estado_suscripcion') or '').strip().lower()
-
-        tz_mx = pytz.timezone('America/Mexico_City')
-        hoy_mx = datetime.now(tz_mx).date()
-
-        # Reset por defecto
-        session['is_pro_active'] = False
-        session.pop('grace_period', None)
-
-        # Permite la entrada si es Trial o Activo, y la fecha aún no pasa
-        if f_end and estado in ['trial', 'activo']:
-            # Normalizamos el fin de suscripción a solo FECHA
-            if isinstance(f_end, str):
-                fecha_vence_mx = datetime.strptime(f_end[:10], '%Y-%m-%d').date()
-            else:
-                fecha_vence_mx = f_end.date() if hasattr(f_end, 'date') else f_end
-
-            # Todo el día siguiente es de gracia
-            dia_gracia = fecha_vence_mx + timedelta(days=1)
-
-            if hoy_mx <= fecha_vence_mx:
-                session['is_pro_active'] = True
-            elif hoy_mx == dia_gracia:
-                session['is_pro_active'] = True
-                session['grace_period'] = True
 
         return f(*args, **kwargs)
     return decorated_function

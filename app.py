@@ -802,6 +802,7 @@ from routes.main import main_bp
 from routes.inventory import inventory_bp
 from routes.admin import admin_bp
 from routes.api import api_bp
+from routes.api_v1 import api_v1_bp
 from routes.catalogo import catalogo_bp
 from routes.shipping import shipping_bp
 from routes.invitaciones_admin import invitaciones_bp
@@ -823,6 +824,7 @@ app.register_blueprint(main_bp)
 app.register_blueprint(inventory_bp)
 app.register_blueprint(admin_bp, url_prefix='/admin')
 app.register_blueprint(api_bp, url_prefix='/api')
+app.register_blueprint(api_v1_bp, url_prefix='/api/v1')
 app.register_blueprint(catalogo_bp)
 app.register_blueprint(shipping_bp)
 app.register_blueprint(invitaciones_bp)
