@@ -2088,6 +2088,66 @@
                             </form>
                         </div>
                     </div>
+                    <div class="config-card mt-4 border border-danger" id="zona-peligro">
+                        <div class="card-header-modern">
+                            <div class="card-title-modern">
+                                <div class="title-icon text-danger">
+                                    <i class="fas fa-trash-alt"></i>
+                                </div>
+                                <div>
+                                    <h5 class="text-danger">Eliminar mi cuenta</h5>
+                                    <small class="text-muted">Esta acción es permanente</small>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="card-body-modern">
+                            <p class="small mb-2">Se borrarán para siempre tu cuenta y todos tus datos: cotizaciones,
+                                ventas, clientes, materiales, recetas, equipos, configuración y logo.
+                                Si tienes una suscripción activa, se cancelará de inmediato y no se te volverá a cobrar.</p>
+                            <p class="small text-danger fw-bold mb-3">No se puede deshacer.</p>
+
+                            <form method="POST" action="{{ url_for('configuracion.eliminar_cuenta') }}" id="form-eliminar-cuenta">
+                                <div class="row g-3">
+                                    <div class="col-md-6">
+                                        <div class="form-group-modern">
+                                            <label class="form-label-modern">Tu contraseña actual</label>
+                                            <input type="password" name="password" class="form-input-modern"
+                                                required autocomplete="current-password">
+                                        </div>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <div class="form-group-modern">
+                                            <label class="form-label-modern">Escribe ELIMINAR para confirmar</label>
+                                            <input type="text" name="confirmacion" id="confirmacion-eliminar"
+                                                class="form-input-modern" required autocomplete="off" placeholder="ELIMINAR">
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="text-end mt-4">
+                                    <button type="submit" id="btn-eliminar-cuenta" class="btn btn-outline-danger rounded-pill px-4 fw-bold" disabled>
+                                        <i class="fas fa-trash-alt me-2"></i>Eliminar mi cuenta para siempre
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                    <script>
+                        (function () {
+                            const input = document.getElementById('confirmacion-eliminar');
+                            const btn = document.getElementById('btn-eliminar-cuenta');
+                            const form = document.getElementById('form-eliminar-cuenta');
+                            input.addEventListener('input', () => {
+                                btn.disabled = input.value.trim().toUpperCase() !== 'ELIMINAR';
+                            });
+                            form.addEventListener('submit', (e) => {
+                                if (!confirm('¿Seguro? Tu cuenta y todos tus datos se borrarán para siempre.')) {
+                                    e.preventDefault();
+                                } else {
+                                    btn.disabled = true;
+                                }
+                            });
+                        })();
+                    </script>
                 </div>
 
                 <!-- ============================================ -->

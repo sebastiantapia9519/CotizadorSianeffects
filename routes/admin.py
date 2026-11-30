@@ -32,6 +32,9 @@ from db import get_db_connection as get_db
 from helpers import admin_required
 from utils.datetime_utils import now_utc, utc_to_local
 from services.cloudflare_service import delete_from_cloudflare
+from services.account_service import (
+    borrar_datos_usuario, borrar_archivos_r2, cancelar_suscripciones_stripe, StripeCancelError
+)
 
 admin_bp = Blueprint('admin', __name__)
 
@@ -1606,38 +1609,19 @@ def delete_user():
             flash(f'Se eliminó {delete_scope} de {target_name}. La cuenta se conserva en {next_module}.', 'success')
             return redirect(url_for(redirect_endpoint))
 
-        # Limpieza de archivos R2
-        cursor.execute('SELECT logo_empresa FROM configuracion WHERE user_id = %s', (user_id,))
-        config_user = cursor.fetchone()
-        if config_user and config_user['logo_empresa'] and 'http' in config_user['logo_empresa']:
-            try:
-                delete_from_cloudflare(config_user['logo_empresa'])
-                current_app.logger.info(f"R2_CLEANUP: Logo de '{target_name}' (ID:{user_id}) eliminado.")
-            except Exception as e:
-                current_app.logger.warning(f"R2_CLEANUP_WARN: No se pudo borrar logo de '{target_name}' → {e}")
+        # Cancelar cobros en Stripe ANTES de borrar (si falla, no se borra nada)
+        cursor.execute('SELECT stripe_customer_id, stripe_subscription_id FROM usuarios WHERE id = %s', (user_id,))
+        stripe_ids = cursor.fetchone()
+        try:
+            cancelar_suscripciones_stripe(stripe_ids['stripe_customer_id'], stripe_ids['stripe_subscription_id'])
+        except StripeCancelError:
+            flash('No se pudo cancelar la suscripción en Stripe. La cuenta NO se eliminó; intenta de nuevo.', 'danger')
+            return redirect(url_for(redirect_endpoint))
 
-        # Borrado en cascada
-        cursor.execute('DELETE FROM auth_codes WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM password_resets WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM logs_actividad WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM user_modules WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM nails_staff WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM venta_detalles WHERE venta_id IN (SELECT id FROM ventas WHERE user_id = %s)', (user_id,))
-        cursor.execute('DELETE FROM ventas WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM movimientos_inventario WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM producto_detalles WHERE producto_id IN (SELECT id FROM productos WHERE user_id = %s)', (user_id,))
-        cursor.execute('DELETE FROM producto_maquinaria WHERE producto_id IN (SELECT id FROM productos WHERE user_id = %s)', (user_id,))
-        cursor.execute('DELETE FROM productos WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM materiales WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM maquinaria WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM shipping_rates WHERE zone_id IN (SELECT id FROM shipping_zones WHERE user_id = %s)', (user_id,))
-        cursor.execute('DELETE FROM shipping_zones WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM shipping_configs WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM tutoriales_estado WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM configuracion WHERE user_id = %s', (user_id,))
-        cursor.execute('DELETE FROM usuarios WHERE id = %s', (user_id,))
-
+        # Borrado completo (mismo servicio que usa "Eliminar mi cuenta")
+        urls_r2 = borrar_datos_usuario(cursor, user_id)
         conn.commit()
+        borrar_archivos_r2(urls_r2)
 
         current_app.logger.warning(
             f"USER_DELETED: Admin '{admin_name}' (ID:{admin_id}) eliminó permanentemente "

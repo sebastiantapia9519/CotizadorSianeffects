@@ -48,6 +48,7 @@ from flask_apscheduler import APScheduler
 
 # --- Locales ---
 from services.cloudflare_service import delete_from_cloudflare
+from services.account_service import borrar_datos_usuario, borrar_archivos_r2
 from services.mail_service import enviar_correo_sian
 from utils.datetime_utils import now_utc
 from db import get_db_connection
@@ -363,45 +364,12 @@ def tarea_limpieza():
             )
             usuarios_out = cursor.fetchall()
 
-            if usuarios_out:
-                ids = [u['id'] for u in usuarios_out]
-                emails = [u['email'] for u in usuarios_out]
-                ph = ', '.join(['%s'] * len(ids))
-                ids_tuple = tuple(ids)
-
-                # Borramos en cascada (tablas hijas primero para no violar FK)
-                cursor.execute(
-                    f"DELETE FROM venta_detalles WHERE venta_id IN "
-                    f"(SELECT id FROM ventas WHERE user_id IN ({ph}))",
-                    ids_tuple
-                )
-                cursor.execute(
-                    f"DELETE FROM producto_detalles WHERE producto_id IN "
-                    f"(SELECT id FROM productos WHERE user_id IN ({ph}))",
-                    ids_tuple
-                )
-                cursor.execute(
-                    f"DELETE FROM producto_maquinaria WHERE producto_id IN "
-                    f"(SELECT id FROM productos WHERE user_id IN ({ph}))",
-                    ids_tuple
-                )
-                cursor.execute(
-                    f"DELETE FROM shipping_rates WHERE zone_id IN "
-                    f"(SELECT id FROM shipping_zones WHERE user_id IN ({ph}))",
-                    ids_tuple
-                )
-
-                # Tablas principales relacionadas al usuario
-                for tabla in ['configuracion', 'maquinaria', 'materiales', 'movimientos_inventario',
-                              'productos', 'ventas', 'shipping_configs', 'shipping_zones']:
-                    cursor.execute(f"DELETE FROM {tabla} WHERE user_id IN ({ph})", ids_tuple)
-
-                # Tablas sin FK user_id pero relacionadas
-                cursor.execute(f"DELETE FROM tutoriales_estado WHERE user_id IN ({ph})", ids_tuple)
-                cursor.execute(f"DELETE FROM usuarios WHERE id IN ({ph})", ids_tuple)
-
-                for email in emails:
-                    logging.warning(f"CUENTA ELIMINADA POR INACTIVIDAD (12+ meses): {email}")
+            # Mismo borrado completo que "Eliminar mi cuenta" (incluye clientes,
+            # nails y archivos en R2). Los archivos se borran tras el commit.
+            urls_r2_pendientes = []
+            for u in usuarios_out:
+                urls_r2_pendientes += borrar_datos_usuario(cursor, u['id'])
+                logging.warning(f"CUENTA ELIMINADA POR INACTIVIDAD (12+ meses): {u['email']}")
 
             # ------------------------------------------------------------------
             # 3. INVITACIONES VENCIDAS (más de 15 días)
@@ -450,6 +418,7 @@ def tarea_limpieza():
                 logging.info(f"Invitaciones expiradas purgadas: {len(invitaciones_basura)}")
 
             conn.commit()
+            borrar_archivos_r2(urls_r2_pendientes)
 
         except Exception as e:
             conn.rollback()

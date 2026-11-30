@@ -6,7 +6,7 @@ from botocore.config import Config
 from datetime import timezone
 from dateutil import parser
 from flask import Blueprint, render_template, request, redirect, url_for, flash, session, current_app, jsonify
-from werkzeug.security import generate_password_hash
+from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from dotenv import load_dotenv
 
@@ -16,6 +16,9 @@ from helpers import login_required, subscription_required
 from utils.datetime_utils import utc_to_local
 from utils.tutorial_utils import debe_mostrar_tutorial, obtener_version_tutorial 
 from services.shipping_service import resolver_ubicacion
+from services.account_service import (
+    borrar_datos_usuario, borrar_archivos_r2, cancelar_suscripciones_stripe, StripeCancelError
+)
 
 # Carga de variables de entorno
 load_dotenv()
@@ -453,6 +456,74 @@ def actualizar_password():
     cursor.close()
     conn.close()
     return redirect(url_for('configuracion.configuracion') + '#list-seguridad')
+
+# ==============================================================================
+# 3b. SERVICIO: ELIMINAR MI CUENTA (permanente)
+# ==============================================================================
+@config_bp.route('/configuracion/eliminar-cuenta', methods=['POST'])
+@login_required
+def eliminar_cuenta():
+    """
+    El usuario elimina su cuenta y TODOS sus datos (cotizador y nails).
+    Pide contraseña + escribir ELIMINAR. Cancela primero la suscripción en
+    Stripe; si eso falla, no se borra nada para no seguir cobrando.
+    """
+    uid = session['user_id']
+    destino_error = url_for('configuracion.configuracion') + '#list-seguridad'
+    password = request.form.get('password') or ''
+    confirmacion = (request.form.get('confirmacion') or '').strip().upper()
+
+    if confirmacion != 'ELIMINAR':
+        flash('Escribe ELIMINAR para confirmar.', 'danger')
+        return redirect(destino_error)
+
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            'SELECT username, email, password, role, stripe_customer_id, stripe_subscription_id '
+            'FROM usuarios WHERE id = %s', (uid,)
+        )
+        user = cursor.fetchone()
+        if not user:
+            session.clear()
+            return redirect(url_for('auth.login'))
+
+        if user['role'] >= 1:
+            flash('Las cuentas de administrador no se pueden eliminar desde aquí.', 'danger')
+            return redirect(destino_error)
+
+        if not user['password'] or not check_password_hash(user['password'], password):
+            current_app.logger.warning(f"ACCOUNT_DELETE_BAD_PASSWORD: ID {uid}")
+            flash('La contraseña no es correcta.', 'danger')
+            return redirect(destino_error)
+
+        try:
+            cancelar_suscripciones_stripe(user['stripe_customer_id'], user['stripe_subscription_id'])
+        except StripeCancelError:
+            flash('No pudimos cancelar tu suscripción en este momento. Tu cuenta NO se eliminó; '
+                  'intenta de nuevo en unos minutos.', 'danger')
+            return redirect(destino_error)
+
+        urls_r2 = borrar_datos_usuario(cursor, uid)
+        conn.commit()
+        borrar_archivos_r2(urls_r2)
+
+        current_app.logger.warning(
+            f"ACCOUNT_SELF_DELETED: '{user['username']}' (ID:{uid}, {user['email']}) eliminó su cuenta."
+        )
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"ACCOUNT_SELF_DELETE_ERROR: ID {uid} → {e}")
+        flash('Ocurrió un error al eliminar tu cuenta. Intenta de nuevo.', 'danger')
+        return redirect(destino_error)
+    finally:
+        cursor.close()
+        conn.close()
+
+    session.clear()
+    flash('Tu cuenta y todos tus datos fueron eliminados. Gracias por usar Sianeffects.', 'success')
+    return redirect(url_for('auth.login'))
 
 # ==============================================================================
 # 4. SERVICIO: ACTUALIZAR NEGOCIO (EXCLUSIVIDAD ÍCONO VS LOGO)
