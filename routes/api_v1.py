@@ -798,6 +798,32 @@ def materiales_eliminar(material_id):
     return _ejecutar(inv.eliminar_material, material_id)
 
 
+
+@api_v1_bp.route('/materiales/<int:material_id>/compra', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def materiales_compra(material_id):
+    """Body: {"cantidad": 2, "tipo_ingreso": "paquete"|"unidad", "nuevo_precio": 150} (precio opcional)."""
+    return _ejecutar(inv.registrar_compra, material_id, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/materiales/<int:material_id>/merma', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def materiales_merma(material_id):
+    """Body: {"cantidad": 1}."""
+    return _ejecutar(inv.registrar_merma, material_id, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/inventario/movimientos', methods=['GET'])
+@api_auth_required
+def inventario_movimientos():
+    """?offset=0&limite=20&material_id=3 (opcional)."""
+    offset = request.args.get('offset', 0, type=int)
+    limite = request.args.get('limite', 20, type=int)
+    material_id = request.args.get('material_id', type=int)
+    return _ejecutar(lambda c, uid: inv.historial_movimientos(c, uid, offset, limite, material_id), escribir=False)
+
 @api_v1_bp.route('/equipos', methods=['GET'])
 @api_auth_required
 def equipos_listar():
