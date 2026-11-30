@@ -33,6 +33,7 @@ from services.cotizador_service import CotizacionError, calcular_precio_producto
 from services import inventario_service as inv
 from services import logistica_service as logistica
 from services import ventas_service as ventas
+from services import resumen_service as resumen
 from utils.datetime_utils import now_utc, utc_to_local
 
 api_v1_bp = Blueprint('api_v1', __name__)
@@ -772,7 +773,7 @@ def _ejecutar(funcion, *args, status_ok=200, escribir=True):
         if escribir:
             conn.commit()
         return jsonify(resultado if resultado is not None else {'ok': True}), status_ok
-    except ventas.VentaError as e:
+    except (ventas.VentaError, resumen.ResumenError) as e:
         conn.rollback()
         return _error(e.mensaje, e.status)
     except inv.InventarioError as e:
@@ -833,6 +834,22 @@ def cotizacion_estado_pedido(venta_id):
 @api_auth_required
 def cotizaciones_estado_pedido_varios():
     return _ejecutar(ventas.cambiar_estado_pedido_varios, request.get_json(silent=True) or {})
+
+
+# =============================================================================
+# Mi Resumen (panel financiero)
+# =============================================================================
+
+@api_v1_bp.route('/resumen', methods=['GET'])
+@api_auth_required
+def resumen_financiero():
+    return _ejecutar(resumen.resumen_mes, request.args.get('anio'), request.args.get('mes'), escribir=False)
+
+
+@api_v1_bp.route('/resumen/calendario', methods=['GET'])
+@api_auth_required
+def resumen_calendario():
+    return _ejecutar(resumen.calendario_mes, request.args.get('anio'), request.args.get('mes'), escribir=False)
 
 
 @api_v1_bp.route('/materiales', methods=['GET'])
