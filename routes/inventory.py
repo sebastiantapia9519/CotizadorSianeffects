@@ -3,6 +3,7 @@ from flask import Blueprint, request, session, jsonify, render_template, redirec
 import json
 from helpers import login_required, subscription_required
 from db import get_db_connection as get_db
+from services import inventario_service as inv
 from utils.datetime_utils import now_utc, ahora_sql
 
 # Importamos las herramientas del tutorial
@@ -422,61 +423,26 @@ def recetas():
 def guardar_receta():
     user_id = session['user_id']
     u_name = session.get('username', 'Anonimo')
-    
+
     data = request.get_json(silent=True)
-    nombre_receta = data.get('nombre', '').strip() if data else ''
-    id_receta = data.get('id', None) # <--- NUEVO: Recibimos el ID si estamos editando
-    
-    if not data or not nombre_receta:
+    if not data or not (data.get('nombre') or '').strip():
         return jsonify({'error': 'Datos incompletos'}), 400
 
     conn = get_db()
     cursor = conn.cursor()
     try:
-        # Validar duplicados (excluyendo la receta actual si la estamos editando)
-        if id_receta:
-            cursor.execute("SELECT id FROM productos WHERE LOWER(nombre) = LOWER(%s) AND user_id = %s AND id != %s", (nombre_receta, user_id, id_receta))
-        else:
-            cursor.execute("SELECT id FROM productos WHERE LOWER(nombre) = LOWER(%s) AND user_id = %s", (nombre_receta, user_id))
-            
-        duplicado = cursor.fetchone()
-        if duplicado:
-            return jsonify({'error': f'Ya existe una receta llamada "{nombre_receta}".'}), 400
-
-        items_json = json.dumps(data.get('materiales', []))
-        
-        if id_receta:
-            # MODO EDICIÓN: Actualizamos la tabla principal y borramos detalles viejos
-            cursor.execute("UPDATE productos SET nombre=%s, items=%s WHERE id=%s AND user_id=%s", 
-                           (nombre_receta, items_json, id_receta, user_id))
-            pid = id_receta
-            cursor.execute("DELETE FROM producto_detalles WHERE producto_id=%s", (pid,))
-            cursor.execute("DELETE FROM producto_maquinaria WHERE producto_id=%s", (pid,))
-            accion_log = f"Editó la receta '{nombre_receta}'"
-        else:
-            # MODO CREACIÓN: Insertamos la receta nueva
-            cursor.execute("INSERT INTO productos (user_id, nombre, items) VALUES (%s, %s, %s) RETURNING id", 
-                           (user_id, nombre_receta, items_json))
-            pid = cursor.fetchone()['id']
-            accion_log = f"Creó la receta '{nombre_receta}'"
-
-        # Insertar los materiales y maquinarias (aplica tanto para edición como creación)
-        for m in data.get('materiales', []):
-            cursor.execute("INSERT INTO producto_detalles (producto_id, material_id, cantidad) VALUES (%s, %s, %s)", 
-                           (pid, m['id'], float(m.get('cantidad', 0))))
-        for e in data.get('maquinaria', []):
-            cursor.execute("INSERT INTO producto_maquinaria (producto_id, maquinaria_id) VALUES (%s, %s)", 
-                           (pid, e['id']))
-
-        cursor.execute("INSERT INTO logs_actividad (user_id, accion, modulo) VALUES (%s, %s, %s)", 
-                       (user_id, accion_log, "Recetas"))
-
+        # Misma lógica que la app (services/inventario_service.py): valida que la receta,
+        # sus materiales y sus equipos sean de este usuario.
+        inv.guardar_receta(cursor, user_id, data, data.get('id') or None, origen='web')
         conn.commit()
         return jsonify({'success': True})
+    except inv.InventarioError as e:
+        conn.rollback()
+        return jsonify({'error': e.mensaje}), 400
     except Exception as e:
         conn.rollback()
-        current_app.logger.error(f"RECIPE_SAVE_ERROR: Usuario '{u_name}' fallo al guardar/editar receta - {e}") 
-        return jsonify({'error': str(e)}), 500
+        current_app.logger.error(f"RECIPE_SAVE_ERROR: Usuario '{u_name}' fallo al guardar/editar receta - {e}")
+        return jsonify({'error': 'No se pudo guardar la receta. Intenta de nuevo.'}), 500
     finally:
         cursor.close()
         conn.close()
@@ -489,17 +455,16 @@ def eliminar_receta(id):
     conn = get_db()
     cursor = conn.cursor()
     try:
-        # Limpieza de dependencias
-        cursor.execute("DELETE FROM producto_detalles WHERE producto_id=%s", (id,))
-        cursor.execute("DELETE FROM producto_maquinaria WHERE producto_id=%s", (id,))
-        cursor.execute("DELETE FROM productos WHERE id=%s AND user_id=%s", (id, user_id))
+        inv.eliminar_receta(cursor, user_id, id, origen='web')
         conn.commit()
-        # Retornamos éxito en JSON para que el JS lo maneje
         return jsonify({"success": True})
+    except inv.InventarioError as e:
+        conn.rollback()
+        return jsonify({"success": False, "error": e.mensaje}), e.status
     except Exception as e:
         conn.rollback()
         current_app.logger.error(f"RECIPE_DELETE_ERROR: Usuario '{u_name}' (ID: {user_id}) fallo al eliminar receta #{id} - {e}")
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "No se pudo eliminar la receta."}), 500
     finally:
         cursor.close()
         conn.close()

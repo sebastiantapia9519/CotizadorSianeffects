@@ -5,7 +5,11 @@ Mismas reglas que las rutas web (routes/inventory.py y routes/configuracion_bp.p
 - Material: precio_unitario = precio_compra / cantidad_paquete. Nombre único por usuario.
 - Equipo: costo_desgaste por uso. Nombre único por usuario.
 - No se puede borrar un material o equipo que use alguna receta.
+- Receta (tabla productos): nombre único, al menos un material; sus materiales y equipos
+  tienen que ser del mismo usuario. La usan la API y las rutas web de recetas.
 """
+
+import json
 
 UNIDADES = {'pieza', 'g', 'kg', 'ml', 'l', 'cm', 'm'}
 
@@ -287,3 +291,145 @@ def eliminar_gasto_fijo(cursor, uid, gasto_id):
     if not fila:
         raise InventarioError('Gasto no encontrado.', 404)
     _log(cursor, uid, f"Eliminó gasto fijo: {fila['nombre']} (app)", "Configuración")
+
+
+# =============================================================================
+# Recetas (tabla productos + producto_detalles + producto_maquinaria)
+# =============================================================================
+
+def _sufijo(origen):
+    return ' (app)' if origen == 'app' else ''
+
+
+def listar_recetas(cursor, uid):
+    """Recetas con sus materiales, equipos y el costo base (materiales + desgaste), como en la web."""
+    cursor.execute("SELECT id, nombre FROM productos WHERE user_id = %s ORDER BY LOWER(nombre)", (uid,))
+    recetas = {r['id']: {'id': r['id'], 'nombre': r['nombre'], 'materiales': [], 'equipos': []}
+               for r in cursor.fetchall()}
+    if not recetas:
+        return []
+    ids = list(recetas)
+
+    cursor.execute("""
+        SELECT pd.producto_id, m.id, m.nombre, m.unidad_medida, m.precio_unitario, pd.cantidad
+        FROM producto_detalles pd
+        JOIN materiales m ON m.id = pd.material_id AND m.user_id = %s
+        WHERE pd.producto_id = ANY(%s)
+        ORDER BY pd.id
+    """, (uid, ids))
+    for r in cursor.fetchall():
+        cantidad = float(r['cantidad'] or 0)
+        precio = float(r['precio_unitario'] or 0)
+        recetas[r['producto_id']]['materiales'].append({
+            'id': r['id'], 'nombre': r['nombre'], 'unidad': r['unidad_medida'] or 'pieza',
+            'cantidad': cantidad, 'precio_unitario': precio, 'costo': round(cantidad * precio, 2),
+        })
+
+    cursor.execute("""
+        SELECT pm.producto_id, q.id, q.nombre, q.costo_desgaste
+        FROM producto_maquinaria pm
+        JOIN maquinaria q ON q.id = pm.maquinaria_id AND q.user_id = %s
+        WHERE pm.producto_id = ANY(%s)
+        ORDER BY pm.id
+    """, (uid, ids))
+    for r in cursor.fetchall():
+        recetas[r['producto_id']]['equipos'].append({
+            'id': r['id'], 'nombre': r['nombre'], 'costo_por_uso': float(r['costo_desgaste'] or 0),
+        })
+
+    for rec in recetas.values():
+        rec['costo_materiales'] = round(sum(m['costo'] for m in rec['materiales']), 2)
+        rec['costo_equipos'] = round(sum(e['costo_por_uso'] for e in rec['equipos']), 2)
+        rec['costo_base'] = round(rec['costo_materiales'] + rec['costo_equipos'], 2)
+    return list(recetas.values())
+
+
+def obtener_receta(cursor, uid, receta_id):
+    for rec in listar_recetas(cursor, uid):
+        if rec['id'] == receta_id:
+            return rec
+    raise InventarioError('Receta no encontrada.', 404)
+
+
+def guardar_receta(cursor, uid, datos, receta_id=None, origen='app'):
+    nombre = (datos.get('nombre') or '').strip()
+    if not nombre:
+        raise InventarioError('La receta necesita un nombre.')
+    if len(nombre) > 150:
+        raise InventarioError('El nombre es demasiado largo.')
+
+    # Materiales: [{id, cantidad}] sin repetir (si se repite, se suman las cantidades)
+    cantidades = {}
+    for m in datos.get('materiales') or []:
+        try:
+            mid = int(m.get('id'))
+        except (TypeError, ValueError, AttributeError):
+            raise InventarioError('Hay un material inválido en la receta.')
+        cantidad = _num(m.get('cantidad'))
+        if cantidad <= 0:
+            raise InventarioError('Cada material necesita una cantidad mayor a 0.')
+        cantidades[mid] = cantidades.get(mid, 0) + cantidad
+    if not cantidades:
+        raise InventarioError('Agrega al menos un material a la receta.')
+
+    # Equipos: acepta [3, 4] o [{id: 3}, {id: 4}] (la web manda objetos)
+    equipos = []
+    for e in datos.get('equipos', datos.get('maquinaria')) or []:
+        try:
+            eid = int(e.get('id') if isinstance(e, dict) else e)
+        except (TypeError, ValueError):
+            raise InventarioError('Hay un equipo inválido en la receta.')
+        if eid not in equipos:
+            equipos.append(eid)
+
+    # Todo tiene que ser de este usuario
+    cursor.execute("SELECT id FROM materiales WHERE user_id = %s AND id = ANY(%s)", (uid, list(cantidades)))
+    if len(cursor.fetchall()) != len(cantidades):
+        raise InventarioError('Uno de los materiales ya no existe. Recarga e intenta de nuevo.')
+    if equipos:
+        cursor.execute("SELECT id FROM maquinaria WHERE user_id = %s AND id = ANY(%s)", (uid, equipos))
+        if len(cursor.fetchall()) != len(equipos):
+            raise InventarioError('Uno de los equipos ya no existe. Recarga e intenta de nuevo.')
+
+    if receta_id:
+        cursor.execute("SELECT id FROM productos WHERE LOWER(nombre) = LOWER(%s) AND user_id = %s AND id != %s",
+                       (nombre, uid, receta_id))
+    else:
+        cursor.execute("SELECT id FROM productos WHERE LOWER(nombre) = LOWER(%s) AND user_id = %s", (nombre, uid))
+    if cursor.fetchone():
+        raise InventarioError(f'Ya existe una receta llamada "{nombre}".', 409)
+
+    items_json = json.dumps([{'id': mid, 'cantidad': c} for mid, c in cantidades.items()])
+    if receta_id:
+        cursor.execute("UPDATE productos SET nombre=%s, items=%s WHERE id=%s AND user_id=%s RETURNING id",
+                       (nombre, items_json, receta_id, uid))
+        if not cursor.fetchone():
+            raise InventarioError('Receta no encontrada.', 404)
+        cursor.execute("DELETE FROM producto_detalles WHERE producto_id=%s", (receta_id,))
+        cursor.execute("DELETE FROM producto_maquinaria WHERE producto_id=%s", (receta_id,))
+        pid = receta_id
+        accion = f"Editó la receta '{nombre}'{_sufijo(origen)}"
+    else:
+        cursor.execute("INSERT INTO productos (user_id, nombre, items) VALUES (%s, %s, %s) RETURNING id",
+                       (uid, nombre, items_json))
+        pid = cursor.fetchone()['id']
+        accion = f"Creó la receta '{nombre}'{_sufijo(origen)}"
+
+    for mid, cantidad in cantidades.items():
+        cursor.execute("INSERT INTO producto_detalles (producto_id, material_id, cantidad) VALUES (%s, %s, %s)",
+                       (pid, mid, cantidad))
+    for eid in equipos:
+        cursor.execute("INSERT INTO producto_maquinaria (producto_id, maquinaria_id) VALUES (%s, %s)", (pid, eid))
+    _log(cursor, uid, accion, "Recetas")
+    return obtener_receta(cursor, uid, pid)
+
+
+def eliminar_receta(cursor, uid, receta_id, origen='app'):
+    cursor.execute("SELECT nombre FROM productos WHERE id=%s AND user_id=%s", (receta_id, uid))
+    rec = cursor.fetchone()
+    if not rec:
+        raise InventarioError('Receta no encontrada.', 404)
+    cursor.execute("DELETE FROM producto_detalles WHERE producto_id=%s", (receta_id,))
+    cursor.execute("DELETE FROM producto_maquinaria WHERE producto_id=%s", (receta_id,))
+    cursor.execute("DELETE FROM productos WHERE id=%s AND user_id=%s", (receta_id, uid))
+    _log(cursor, uid, f"Eliminó la receta '{rec['nombre']}'{_sufijo(origen)}", "Recetas")

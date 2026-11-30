@@ -610,6 +610,35 @@ def gastos_eliminar(gasto_id):
     return _ejecutar(lambda c, uid: (inv.eliminar_gasto_fijo(c, uid, gasto_id), inv.leer_configuracion(c, uid))[1])
 
 
+# Recetas: GET /recetas/<id> (arriba) la usa el cotizador para cargar una receta.
+
+@api_v1_bp.route('/recetas', methods=['GET'])
+@api_auth_required
+def recetas_listar():
+    return _ejecutar(lambda c, uid: {'recetas': inv.listar_recetas(c, uid)}, escribir=False)
+
+
+@api_v1_bp.route('/recetas', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def recetas_crear():
+    return _ejecutar(inv.guardar_receta, request.get_json(silent=True) or {}, status_ok=201)
+
+
+@api_v1_bp.route('/recetas/<int:receta_id>', methods=['PUT'])
+@api_auth_required
+@api_pro_required
+def recetas_actualizar(receta_id):
+    return _ejecutar(inv.guardar_receta, request.get_json(silent=True) or {}, receta_id)
+
+
+@api_v1_bp.route('/recetas/<int:receta_id>', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def recetas_eliminar(receta_id):
+    return _ejecutar(inv.eliminar_receta, receta_id)
+
+
 # =============================================================================
 # Cuenta
 # =============================================================================
