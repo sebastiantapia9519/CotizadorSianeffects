@@ -205,13 +205,18 @@ def guardar_venta_core(cursor, u_id, data):
     pagado_historico = 0.0
     if venta_id:
         cursor.execute("""
-            SELECT monto_pagado
+            SELECT monto_pagado, estado
             FROM ventas
             WHERE id=%s AND user_id=%s
+            FOR UPDATE
         """, (venta_id, u_id))
         row = cursor.fetchone()
-        if row:
-            pagado_historico = float(row['monto_pagado'])
+        # Sin esto, un id ajeno borraría los productos de ese folio (el DELETE de abajo no filtra por usuario)
+        if not row:
+            raise CotizacionError('Folio no encontrado.', 404)
+        if row['estado'] == 'cancelada':
+            raise CotizacionError('No se puede editar un folio anulado.', 400)
+        pagado_historico = float(row['monto_pagado'] or 0)
 
     monto_pagado_total = pagado_historico + monto_pagado_request
 

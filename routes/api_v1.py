@@ -32,7 +32,8 @@ from services.account_service import (
 from services.cotizador_service import CotizacionError, calcular_precio_producto, guardar_venta_core
 from services import inventario_service as inv
 from services import logistica_service as logistica
-from utils.datetime_utils import now_utc
+from services import ventas_service as ventas
+from utils.datetime_utils import now_utc, utc_to_local
 
 api_v1_bp = Blueprint('api_v1', __name__)
 
@@ -606,6 +607,13 @@ def listar_cotizaciones():
         where += (" AND (CAST(id AS TEXT) ILIKE %s OR TRANSLATE(LOWER(cliente), 'áéíóú', 'aeiou') "
                   "ILIKE TRANSLATE(LOWER(%s), 'áéíóú', 'aeiou'))")
         params.extend([f'%{q}%', f'%{q}%'])
+    entrega = request.args.get('entrega', 'all')
+    if entrega != 'all':
+        from routes.main import ENTREGA_FILTROS_PERMITIDOS, entrega_filter_sql
+        if entrega in ENTREGA_FILTROS_PERMITIDOS:
+            sql_entrega, params_entrega = entrega_filter_sql(entrega)
+            where += sql_entrega
+            params.extend(params_entrega)
 
     conn = get_db()
     cursor = conn.cursor()
@@ -640,7 +648,11 @@ def detalle_cotizacion(venta_id):
     conn = get_db()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT * FROM ventas WHERE id = %s AND user_id = %s", (venta_id, g.api_user['id']))
+        cursor.execute("""
+            SELECT v.*, c.nombre AS cliente_relacional, c.contacto, c.plataforma, c.notas_cliente
+            FROM ventas v LEFT JOIN clientes c ON c.id = v.cliente_id AND c.user_id = v.user_id
+            WHERE v.id = %s AND v.user_id = %s
+        """, (venta_id, g.api_user['id']))
         v = cursor.fetchone()
         if not v:
             return _error('Cotización no encontrada.', 404)
@@ -668,6 +680,11 @@ def detalle_cotizacion(venta_id):
         'id': v['id'], 'cliente': v['cliente'], 'cliente_id': v.get('cliente_id'),
         'fecha': _fecha(v['fecha']), 'vence': _fecha(v.get('fecha_vencimiento')),
         'estado': v['estado'], 'estado_pedido': v.get('estado_pedido'),
+        # Logística (fecha_entrega_local es la hora de México en formato YYYY-MM-DDTHH:MM, como la web)
+        'fecha_entrega': _fecha(v.get('fecha_entrega')),
+        'fecha_entrega_local': utc_to_local(v['fecha_entrega']).strftime('%Y-%m-%dT%H:%M') if v.get('fecha_entrega') else None,
+        'metodo_entrega': v.get('metodo_entrega'), 'notas_pedido': v.get('notas_pedido'),
+        'contacto': v.get('contacto'), 'plataforma': v.get('plataforma'), 'notas_cliente': v.get('notas_cliente'),
         'subtotal': _num(v['subtotal']), 'envio': _num(v['envio']),
         'descuento_porcentaje': _num(v['descuento_porcentaje']), 'descuento_monto': _num(v['descuento_monto']),
         'impuestos': _num(v['impuestos']),
@@ -755,6 +772,9 @@ def _ejecutar(funcion, *args, status_ok=200, escribir=True):
         if escribir:
             conn.commit()
         return jsonify(resultado if resultado is not None else {'ok': True}), status_ok
+    except ventas.VentaError as e:
+        conn.rollback()
+        return _error(e.mensaje, e.status)
     except inv.InventarioError as e:
         conn.rollback()
         body = {'error': e.mensaje}
@@ -769,6 +789,50 @@ def _ejecutar(funcion, *args, status_ok=200, escribir=True):
     finally:
         cursor.close()
         conn.close()
+
+
+# =============================================================================
+# Acciones sobre folios del historial
+# =============================================================================
+
+@api_v1_bp.route('/cotizaciones/<int:venta_id>/abono', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def cotizacion_abono(venta_id):
+    """Registra un pago. En una cotización la convierte en venta (anticipo o pagado)."""
+    return _ejecutar(ventas.registrar_abono, venta_id, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/cotizaciones/<int:venta_id>/cancelar', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def cotizacion_cancelar(venta_id):
+    return _ejecutar(ventas.cancelar_venta, venta_id)
+
+
+@api_v1_bp.route('/cotizaciones/<int:venta_id>/vencimiento', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def cotizacion_vencimiento(venta_id):
+    return _ejecutar(ventas.extender_vencimiento, venta_id, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/cotizaciones/<int:venta_id>/logistica', methods=['PUT'])
+@api_auth_required
+def cotizacion_logistica(venta_id):
+    return _ejecutar(ventas.actualizar_logistica, venta_id, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/cotizaciones/<int:venta_id>/estado-pedido', methods=['POST'])
+@api_auth_required
+def cotizacion_estado_pedido(venta_id):
+    return _ejecutar(ventas.cambiar_estado_pedido, venta_id, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/cotizaciones/estado-pedido', methods=['POST'])
+@api_auth_required
+def cotizaciones_estado_pedido_varios():
+    return _ejecutar(ventas.cambiar_estado_pedido_varios, request.get_json(silent=True) or {})
 
 
 @api_v1_bp.route('/materiales', methods=['GET'])
