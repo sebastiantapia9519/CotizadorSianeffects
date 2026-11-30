@@ -205,7 +205,7 @@ def guardar_venta_core(cursor, u_id, data):
     pagado_historico = 0.0
     if venta_id:
         cursor.execute("""
-            SELECT monto_pagado, estado
+            SELECT monto_pagado, estado, fecha
             FROM ventas
             WHERE id=%s AND user_id=%s
             FOR UPDATE
@@ -217,6 +217,12 @@ def guardar_venta_core(cursor, u_id, data):
         if row['estado'] == 'cancelada':
             raise CotizacionError('No se puede editar un folio anulado.', 400)
         pagado_historico = float(row['monto_pagado'] or 0)
+        # Editar no cambia la fecha del folio, salvo que el usuario elija otro día a propósito
+        fecha_original = row.get('fecha')
+        if fecha_original:
+            dia_original = fecha_original if isinstance(fecha_original, str) else utc_to_local(fecha_original).strftime('%Y-%m-%d')
+            if not fecha_usuario or str(dia_original)[:10] == str(fecha_usuario)[:10]:
+                fecha_actual = fecha_original
 
     monto_pagado_total = pagado_historico + monto_pagado_request
 
