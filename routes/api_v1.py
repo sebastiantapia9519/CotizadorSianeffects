@@ -30,6 +30,7 @@ from services.account_service import (
     StripeCancelError, borrar_archivos_r2, borrar_datos_usuario, cancelar_suscripciones_stripe,
 )
 from services.cotizador_service import CotizacionError, calcular_precio_producto, guardar_venta_core
+from services import inventario_service as inv
 from utils.datetime_utils import now_utc
 
 api_v1_bp = Blueprint('api_v1', __name__)
@@ -495,6 +496,118 @@ def guardar_cotizacion():
         cursor.close()
         conn.close()
     return jsonify({'id': venta_id}), 201
+
+
+# =============================================================================
+# Materiales, equipos y configuración
+# =============================================================================
+
+def _ejecutar(funcion, *args, status_ok=200, escribir=True):
+    """Corre una función del servicio en una transacción y traduce sus errores."""
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        resultado = funcion(cursor, g.api_user['id'], *args)
+        if escribir:
+            conn.commit()
+        return jsonify(resultado if resultado is not None else {'ok': True}), status_ok
+    except inv.InventarioError as e:
+        conn.rollback()
+        body = {'error': e.mensaje}
+        if e.recetas:
+            body['recetas'] = e.recetas
+            body['code'] = 'EN_USO'
+        return jsonify(body), e.status
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"API_INV_ERROR: usuario {g.api_user['id']} - {e}")
+        return _error('No se pudo completar la acción. Intenta de nuevo.', 500)
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@api_v1_bp.route('/materiales', methods=['GET'])
+@api_auth_required
+def materiales_listar():
+    return _ejecutar(lambda c, uid: {'materiales': inv.listar_materiales(c, uid)}, escribir=False)
+
+
+@api_v1_bp.route('/materiales', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def materiales_crear():
+    return _ejecutar(inv.guardar_material, request.get_json(silent=True) or {}, status_ok=201)
+
+
+@api_v1_bp.route('/materiales/<int:material_id>', methods=['PUT'])
+@api_auth_required
+@api_pro_required
+def materiales_actualizar(material_id):
+    return _ejecutar(inv.guardar_material, request.get_json(silent=True) or {}, material_id)
+
+
+@api_v1_bp.route('/materiales/<int:material_id>', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def materiales_eliminar(material_id):
+    return _ejecutar(inv.eliminar_material, material_id)
+
+
+@api_v1_bp.route('/equipos', methods=['GET'])
+@api_auth_required
+def equipos_listar():
+    return _ejecutar(lambda c, uid: {'equipos': inv.listar_equipos(c, uid)}, escribir=False)
+
+
+@api_v1_bp.route('/equipos', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def equipos_crear():
+    return _ejecutar(inv.guardar_equipo, request.get_json(silent=True) or {}, status_ok=201)
+
+
+@api_v1_bp.route('/equipos/<int:equipo_id>', methods=['PUT'])
+@api_auth_required
+@api_pro_required
+def equipos_actualizar(equipo_id):
+    return _ejecutar(inv.guardar_equipo, request.get_json(silent=True) or {}, equipo_id)
+
+
+@api_v1_bp.route('/equipos/<int:equipo_id>', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def equipos_eliminar(equipo_id):
+    return _ejecutar(inv.eliminar_equipo, equipo_id)
+
+
+@api_v1_bp.route('/configuracion', methods=['GET'])
+@api_auth_required
+def configuracion_leer():
+    return _ejecutar(inv.leer_configuracion, escribir=False)
+
+
+@api_v1_bp.route('/configuracion', methods=['PUT'])
+@api_auth_required
+@api_pro_required
+def configuracion_actualizar():
+    return _ejecutar(inv.actualizar_configuracion, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/gastos-fijos', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def gastos_crear():
+    datos = request.get_json(silent=True) or {}
+    return _ejecutar(lambda c, uid: (inv.agregar_gasto_fijo(c, uid, datos), inv.leer_configuracion(c, uid))[1],
+                     status_ok=201)
+
+
+@api_v1_bp.route('/gastos-fijos/<int:gasto_id>', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def gastos_eliminar(gasto_id):
+    return _ejecutar(lambda c, uid: (inv.eliminar_gasto_fijo(c, uid, gasto_id), inv.leer_configuracion(c, uid))[1])
 
 
 # =============================================================================
