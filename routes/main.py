@@ -117,7 +117,8 @@ def marcar_leida(notif_id):
     conn = get_db()
     cursor = conn.cursor()
     try:
-        cursor.execute("UPDATE notificaciones_manuales SET leida = TRUE WHERE id = %s", (notif_id,))
+        cursor.execute("UPDATE notificaciones_manuales SET leida = TRUE WHERE id = %s AND user_id = %s",
+                       (notif_id, session['user_id']))
         conn.commit()
     finally:
         cursor.close()
