@@ -36,6 +36,7 @@ from services import ventas_service as ventas
 from services import resumen_service as resumen
 from services import clientes_service as clientes
 from services import perfil_service as perfil
+from services import notificaciones_service as notificaciones
 from utils.datetime_utils import now_utc, utc_to_local
 
 api_v1_bp = Blueprint('api_v1', __name__)
@@ -482,7 +483,7 @@ def me():
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT nombre_empresa, logo_empresa, margen_ganancia, porcentaje_gastos_operativos,
+            SELECT nombre_empresa, logo_empresa, icono_empresa, margen_ganancia, porcentaje_gastos_operativos,
                    labor_activa, salario_deseado, horas_semanales
             FROM configuracion WHERE user_id = %s
         """, (g.api_user['id'],))
@@ -494,7 +495,8 @@ def me():
     body = _usuario_json(g.api_user)
     body['negocio'] = {
         'nombre': config.get('nombre_empresa'),
-        'logo_url': config.get('logo_empresa'),
+        'logo_url': config.get('logo_empresa') or None,
+        'icono': config.get('icono_empresa') or '🎨',
         'margen_ganancia': _num(config.get('margen_ganancia')),
         'porcentaje_gastos_operativos': _num(config.get('porcentaje_gastos_operativos')),
         # Si es true, la mano de obra se captura en MINUTOS; si no, en dinero
@@ -775,7 +777,8 @@ def _ejecutar(funcion, *args, status_ok=200, escribir=True):
         if escribir:
             conn.commit()
         return jsonify(resultado if resultado is not None else {'ok': True}), status_ok
-    except (ventas.VentaError, resumen.ResumenError, clientes.ClienteError, perfil.PerfilError) as e:
+    except (ventas.VentaError, resumen.ResumenError, clientes.ClienteError, perfil.PerfilError,
+            notificaciones.NotificacionError) as e:
         conn.rollback()
         return _error(e.mensaje, e.status)
     except inv.InventarioError as e:
@@ -969,6 +972,22 @@ def equipos_actualizar(equipo_id):
 @api_pro_required
 def equipos_eliminar(equipo_id):
     return _ejecutar(inv.eliminar_equipo, equipo_id)
+
+
+# =============================================================================
+# Notificaciones (la campanita)
+# =============================================================================
+
+@api_v1_bp.route('/notificaciones', methods=['GET'])
+@api_auth_required
+def notificaciones_listar():
+    return _ejecutar(notificaciones.listar, escribir=False)
+
+
+@api_v1_bp.route('/notificaciones/<string:aviso_id>/cerrar', methods=['POST'])
+@api_auth_required
+def notificaciones_cerrar(aviso_id):
+    return _ejecutar(notificaciones.cerrar, aviso_id)
 
 
 # =============================================================================
