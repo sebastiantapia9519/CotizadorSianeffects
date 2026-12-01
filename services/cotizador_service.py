@@ -10,7 +10,7 @@ Lógica del cotizador compartida entre la web y la API de la app.
 
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from dateutil import parser
 from flask import current_app
@@ -159,13 +159,19 @@ def guardar_venta_core(cursor, u_id, data):
     hoy_local = ahora_local.strftime('%Y-%m-%d') if ahora_local else now_utc().strftime('%Y-%m-%d')
 
     # 1. Definimos fecha_actual
-    if fecha_usuario and fecha_usuario != hoy_local:
-        # Si eligió una fecha manual (pasado), la usamos
-        hora_actual = datetime.now().strftime("%H:%M:%S")
-        fecha_actual = f"{fecha_usuario} {hora_actual}"
-    else:
-        # Si no hay fecha o es hoy, usamos tu función estándar
-        fecha_actual = ahora_sql()
+    fecha_manual = None
+    if fecha_usuario and str(fecha_usuario)[:10] != hoy_local:
+        try:
+            dia = datetime.strptime(str(fecha_usuario)[:10], '%Y-%m-%d').date()
+        except ValueError:
+            dia = None
+        # Solo días pasados: una fecha futura o inválida se toma como hoy
+        if dia and ahora_local and dia < ahora_local.date():
+            # El día que eligió + la hora actual EN MÉXICO, guardado en UTC
+            # (antes se mezclaba con la hora UTC y las ventas de la noche caían un día antes)
+            local = ahora_local.replace(year=dia.year, month=dia.month, day=dia.day)
+            fecha_manual = local.astimezone(timezone.utc)
+    fecha_actual = fecha_manual or ahora_sql()
 
     # 2. Definimos fecha_vencimiento (Siempre basada en fecha_actual)
     try:

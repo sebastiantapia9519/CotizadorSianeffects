@@ -18,7 +18,7 @@ import hashlib
 import json
 import math
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import wraps
 
 from flask import Blueprint, current_app, g, jsonify, request
@@ -742,8 +742,19 @@ def guardar_cotizacion():
         if not isinstance(it.get('composicion', '[]'), str):
             it['composicion'] = json.dumps(it['composicion'], ensure_ascii=False)
     data['estado'] = data.get('estado') or 'cotizacion'
-    # La app no elige fecha manual: siempre hoy
-    data.pop('fecha_venta', None)
+    # Fecha de la venta (opcional, "YYYY-MM-DD", solo días pasados). Al editar se conserva la original.
+    fecha = data.pop('fecha_venta', None)
+    if fecha and not data.get('id'):
+        try:
+            dia = datetime.strptime(str(fecha)[:10], '%Y-%m-%d').date()
+        except ValueError:
+            return _error('La fecha de la venta no es válida.', 400)
+        hoy = utc_to_local(now_utc()).date()
+        if dia > hoy:
+            return _error('La fecha de la venta no puede ser futura.', 400)
+        if (hoy - dia).days > 366 * 5:
+            return _error('La fecha de la venta es demasiado antigua.', 400)
+        data['fecha_venta'] = dia.isoformat()
 
     uid = g.api_user['id']
     conn = get_db()
@@ -972,6 +983,33 @@ def equipos_actualizar(equipo_id):
 @api_pro_required
 def equipos_eliminar(equipo_id):
     return _ejecutar(inv.eliminar_equipo, equipo_id)
+
+
+# =============================================================================
+# Reporte en Excel (mismo archivo que "Descargar Excel" de la web)
+# =============================================================================
+
+@api_v1_bp.route('/reportes/excel', methods=['GET'])
+@api_auth_required
+@api_pro_required
+def reporte_excel():
+    from flask import send_file
+    from services.reporte_service import generar_excel
+    uid = g.api_user['id']
+    conn = get_db()
+    try:
+        archivo = generar_excel(conn, uid)
+    except Exception as e:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        current_app.logger.error(f"API_EXPORT_ERROR: usuario {uid} - {e}")
+        return _error('No se pudo generar el Excel. Intenta de nuevo.', 500)
+    current_app.logger.info(f"EXPORT_DATA: usuario {uid} descargó el reporte en Excel (app)")
+    nombre = f"Reporte_Sianeffects_{utc_to_local(now_utc()).strftime('%Y%m%d')}.xlsx"
+    return send_file(archivo, download_name=nombre, as_attachment=True,
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 
 # =============================================================================
