@@ -34,6 +34,7 @@ from services import inventario_service as inv
 from services import logistica_service as logistica
 from services import ventas_service as ventas
 from services import resumen_service as resumen
+from services import clientes_service as clientes
 from utils.datetime_utils import now_utc, utc_to_local
 
 api_v1_bp = Blueprint('api_v1', __name__)
@@ -773,7 +774,7 @@ def _ejecutar(funcion, *args, status_ok=200, escribir=True):
         if escribir:
             conn.commit()
         return jsonify(resultado if resultado is not None else {'ok': True}), status_ok
-    except (ventas.VentaError, resumen.ResumenError) as e:
+    except (ventas.VentaError, resumen.ResumenError, clientes.ClienteError) as e:
         conn.rollback()
         return _error(e.mensaje, e.status)
     except inv.InventarioError as e:
@@ -850,6 +851,43 @@ def resumen_financiero():
 @api_auth_required
 def resumen_calendario():
     return _ejecutar(resumen.calendario_mes, request.args.get('anio'), request.args.get('mes'), escribir=False)
+
+
+# =============================================================================
+# Clientes (fichas, como /clientes en la web)
+# =============================================================================
+
+@api_v1_bp.route('/clientes', methods=['GET'])
+@api_auth_required
+def clientes_listar():
+    return _ejecutar(clientes.listar, request.args.get('q'), escribir=False)
+
+
+@api_v1_bp.route('/clientes/<int:cliente_id>', methods=['GET'])
+@api_auth_required
+def clientes_detalle(cliente_id):
+    return _ejecutar(clientes.detalle, cliente_id, escribir=False)
+
+
+@api_v1_bp.route('/clientes', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def clientes_crear():
+    return _ejecutar(clientes.crear, request.get_json(silent=True) or {}, status_ok=201)
+
+
+@api_v1_bp.route('/clientes/<int:cliente_id>', methods=['PUT'])
+@api_auth_required
+@api_pro_required
+def clientes_actualizar(cliente_id):
+    return _ejecutar(clientes.actualizar, cliente_id, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/clientes/<int:cliente_id>', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def clientes_eliminar(cliente_id):
+    return _ejecutar(clientes.eliminar, cliente_id)
 
 
 @api_v1_bp.route('/materiales', methods=['GET'])
