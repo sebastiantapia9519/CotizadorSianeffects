@@ -35,6 +35,7 @@ from services import logistica_service as logistica
 from services import ventas_service as ventas
 from services import resumen_service as resumen
 from services import clientes_service as clientes
+from services import perfil_service as perfil
 from utils.datetime_utils import now_utc, utc_to_local
 
 api_v1_bp = Blueprint('api_v1', __name__)
@@ -774,7 +775,7 @@ def _ejecutar(funcion, *args, status_ok=200, escribir=True):
         if escribir:
             conn.commit()
         return jsonify(resultado if resultado is not None else {'ok': True}), status_ok
-    except (ventas.VentaError, resumen.ResumenError, clientes.ClienteError) as e:
+    except (ventas.VentaError, resumen.ResumenError, clientes.ClienteError, perfil.PerfilError) as e:
         conn.rollback()
         return _error(e.mensaje, e.status)
     except inv.InventarioError as e:
@@ -968,6 +969,44 @@ def equipos_actualizar(equipo_id):
 @api_pro_required
 def equipos_eliminar(equipo_id):
     return _ejecutar(inv.eliminar_equipo, equipo_id)
+
+
+# =============================================================================
+# Perfil, contraseña y logo
+# =============================================================================
+
+@api_v1_bp.route('/perfil', methods=['GET'])
+@api_auth_required
+def perfil_leer():
+    return _ejecutar(perfil.leer, escribir=False)
+
+
+@api_v1_bp.route('/perfil', methods=['PUT'])
+@api_auth_required
+def perfil_actualizar():
+    return _ejecutar(perfil.actualizar, request.get_json(silent=True) or {})
+
+
+@api_v1_bp.route('/perfil/password', methods=['POST'])
+@api_auth_required
+def perfil_password():
+    return _ejecutar(perfil.cambiar_password, request.get_json(silent=True) or {}, g.api_token_id)
+
+
+@api_v1_bp.route('/configuracion/logo', methods=['POST'])
+@api_auth_required
+@api_pro_required
+def configuracion_logo_subir():
+    """multipart/form-data con el archivo en el campo "logo" (PNG, JPG o WEBP, máx. 5 MB)."""
+    return _ejecutar(perfil.subir_logo, request.files.get('logo'))
+
+
+@api_v1_bp.route('/configuracion/logo', methods=['DELETE'])
+@api_auth_required
+@api_pro_required
+def configuracion_logo_quitar():
+    datos = request.get_json(silent=True) or {}
+    return _ejecutar(perfil.quitar_logo, datos.get('icono_empresa'))
 
 
 @api_v1_bp.route('/configuracion', methods=['GET'])

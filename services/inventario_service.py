@@ -306,6 +306,7 @@ CAMPOS_CONFIG = {
     'horas_semanales': ('horas_semanales', float),
     'inventario_activo': ('inventario_activo', bool),
     'ticket_bw': ('ticket_bw', bool),
+    'icono_empresa': ('icono_empresa', str),
 }
 
 
@@ -361,6 +362,8 @@ def actualizar_configuracion(cursor, uid, datos):
             valor = (valor or '').strip()
             if columna == 'notas_ticket':
                 valor = valor[:150]
+            elif columna == 'icono_empresa':
+                valor = valor[:8] or '🎨'
         columnas.append(f"{columna} = %s")
         valores.append(valor)
 
