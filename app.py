@@ -814,6 +814,7 @@ from routes.user_dashboard import user_dash_bp
 from routes.chatbot import chatbot_bp
 from routes.payments import payments_bp
 from routes.embajadoras import embajadoras_bp
+from routes.paginas_pago import paginas_pago_bp
 
 
 #Nails
@@ -836,6 +837,7 @@ app.register_blueprint(user_dash_bp)
 app.register_blueprint(chatbot_bp)
 app.register_blueprint(payments_bp, url_prefix='/payments')
 app.register_blueprint(embajadoras_bp)
+app.register_blueprint(paginas_pago_bp)
 
 #Nails
 app.register_blueprint(nails_bp)

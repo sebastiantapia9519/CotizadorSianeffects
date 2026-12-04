@@ -1,0 +1,81 @@
+{% extends "layout.html" %}
+
+{% block title %}Páginas de pago | Admin Sianeffects{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4 mt-4">
+    <div>
+        <h2 class="fw-bold mb-0">Páginas de pago</h2>
+        <div class="text-body-secondary small">Copia el enlace y grábalo en la etiqueta NFC. Puedes cambiar los datos después sin regrabarla.</div>
+    </div>
+    <a class="btn btn-primary rounded-pill px-4 fw-bold" href="{{ url_for('paginas_pago.formulario') }}">
+        <i class="fas fa-plus me-1"></i> Nueva página
+    </a>
+</div>
+
+{% if not paginas %}
+<div class="card-custom p-5 text-center">
+    <h5 class="fw-bold">Aún no hay páginas de pago</h5>
+    <p class="text-body-secondary mb-0">Crea la primera con el logo, el banco, la CLABE y el titular del negocio.</p>
+</div>
+{% endif %}
+
+<div class="row g-3">
+    {% for p in paginas %}
+    <div class="col-md-6 col-xl-4">
+        <div class="card-custom p-4 h-100 d-flex flex-column">
+            <div class="d-flex align-items-center gap-3 mb-3">
+                {% if p.logo_url %}
+                <img src="{{ p.logo_url }}" alt="" width="56" height="56" class="rounded-3 flex-shrink-0" style="object-fit: contain; background: {{ p.color_tarjeta }};">
+                {% endif %}
+                <div class="flex-grow-1" style="min-width: 0;">
+                    <div class="fw-bold text-truncate">{{ p.nombre }}</div>
+                    <span class="badge {{ 'text-bg-success' if p.activa else 'text-bg-secondary' }}">{{ 'Activa' if p.activa else 'Desactivada' }}</span>
+                </div>
+            </div>
+            <div class="small mb-3">
+                <div>{{ p.banco }} · {{ p.titular }}</div>
+                <div class="font-monospace">{{ p.clabe }}</div>
+                <a href="{{ p.url }}" target="_blank" rel="noopener" class="text-break">{{ p.url }}</a>
+            </div>
+            <div class="d-flex flex-wrap gap-2 mt-auto">
+                <button type="button" class="btn btn-sm btn-primary js-copiar" data-copy="{{ p.url }}">Copiar enlace</button>
+                <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('paginas_pago.formulario', pagina_id=p.id) }}">Editar</a>
+                <form method="POST" action="{{ url_for('paginas_pago.cambiar_estado', pagina_id=p.id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="activa" value="{{ 0 if p.activa else 1 }}">
+                    <button class="btn btn-sm btn-outline-secondary">{{ 'Desactivar' if p.activa else 'Activar' }}</button>
+                </form>
+                <form method="POST" action="{{ url_for('paginas_pago.eliminar', pagina_id=p.id) }}" class="js-eliminar" data-nombre="{{ p.nombre }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button class="btn btn-sm btn-outline-danger">Eliminar</button>
+                </form>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    document.querySelectorAll('.js-copiar').forEach(function (boton) {
+        boton.addEventListener('click', async function () {
+            try {
+                await navigator.clipboard.writeText(boton.dataset.copy);
+                boton.textContent = '¡Copiado!';
+                setTimeout(function () { boton.textContent = 'Copiar enlace'; }, 2000);
+            } catch (e) {
+                window.prompt('Copia el enlace:', boton.dataset.copy);
+            }
+        });
+    });
+    document.querySelectorAll('.js-eliminar').forEach(function (form) {
+        form.addEventListener('submit', function (e) {
+            if (!confirm('¿Eliminar la página de "' + form.dataset.nombre + '"? Las etiquetas NFC con este enlace dejarán de funcionar.')) {
+                e.preventDefault();
+            }
+        });
+    });
+</script>
+{% endblock %}
