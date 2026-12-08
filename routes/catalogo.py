@@ -197,6 +197,7 @@ def admin_productos(cat_id):
             descripcion = request.form['descripcion']
             precio = request.form.get('precio', 0)
             stock_status = True if request.form.get('en_stock') else False
+            ocultar_precio = True if request.form.get('ocultar_precio') else False
             media_url = request.form.get('media_url', '').strip()
             media_type = request.form.get('media_type')
 
@@ -216,9 +217,10 @@ def admin_productos(cat_id):
                 if producto_id:
                     cursor.execute('''
                         UPDATE catalogo_productos
-                        SET titulo = %s, descripcion = %s, precio = %s, media_url = %s, media_type = %s, stock = %s
+                        SET titulo = %s, descripcion = %s, precio = %s, media_url = %s, media_type = %s, stock = %s,
+                            ocultar_precio = %s
                         WHERE id = %s
-                    ''', (titulo, descripcion, precio, media_url, media_type, stock_status, producto_id))
+                    ''', (titulo, descripcion, precio, media_url, media_type, stock_status, ocultar_precio, producto_id))
                     conn.commit()
                     current_app.logger.info(f"CATALOG_PRODUCT_UPDATED: Usuario '{u_name}' (ID: {u_id}) actualizo el producto '{titulo}' (ID: {producto_id})")
                     flash('Producto actualizado correctamente.', 'success')
@@ -237,9 +239,9 @@ def admin_productos(cat_id):
 
                     cursor.execute('''
                         INSERT INTO catalogo_productos
-                        (categoria_id, sku, titulo, descripcion, media_url, media_type, precio, stock)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ''', (cat_id, sku_generado, titulo, descripcion, media_url, media_type, precio, stock_status))
+                        (categoria_id, sku, titulo, descripcion, media_url, media_type, precio, stock, ocultar_precio)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ''', (cat_id, sku_generado, titulo, descripcion, media_url, media_type, precio, stock_status, ocultar_precio))
                     conn.commit()
                     current_app.logger.info(f"CATALOG_PRODUCT_CREATED: Usuario '{u_name}' (ID: {u_id}) creo el producto '{titulo}' (SKU: {sku_generado})")
                     flash(f'Producto agregado. SKU asignado: {sku_generado}', 'success')
@@ -429,7 +431,11 @@ def ver_catalogo():
         ''')
         productos_por_cat = {}
         for prod in cursor.fetchall():
-            productos_por_cat.setdefault(prod['categoria_id'], []).append(dict(prod))
+            p = dict(prod)
+            # Precio oculto: no lo mandamos al HTML (ni en data-*), solo la bandera
+            if p.get('ocultar_precio'):
+                p['precio'] = 0
+            productos_por_cat.setdefault(p['categoria_id'], []).append(p)
     finally:
         cursor.close()
         conn.close()
@@ -509,6 +515,35 @@ def update_stock():
         return jsonify({'success': True})
     except Exception as e:
         current_app.logger.error(f"CATALOG_STOCK_ERROR: Usuario '{u_name}' (ID: {u_id}) fallo al actualizar stock de producto ID {prod_id} - {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        cursor.close()
+        conn.close()
+
+# =========================================================
+# 8. OCULTAR / MOSTRAR PRECIO EN EL CATALOGO PUBLICO (API)
+# =========================================================
+@catalogo_bp.route('/api/catalogo/ocultar-precio', methods=['POST'])
+@login_required
+@admin_api_required
+def toggle_ocultar_precio():
+    u_name = session.get('username', 'Anonimo')
+    u_id = session.get('user_id', 'N/A')
+    data = request.get_json(silent=True) or {}
+    prod_id = data.get('id')
+    ocultar = True if data.get('ocultar') else False
+
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('UPDATE catalogo_productos SET ocultar_precio = %s WHERE id = %s', (ocultar, prod_id))
+        conn.commit()
+        estado_str = "oculto" if ocultar else "visible"
+        current_app.logger.info(f"CATALOG_PRICE_VISIBILITY: Usuario '{u_name}' (ID: {u_id}) dejo el precio del producto ID {prod_id} {estado_str}")
+        return jsonify({'success': True})
+    except Exception as e:
+        conn.rollback()
+        current_app.logger.error(f"CATALOG_PRICE_VISIBILITY_ERROR: Usuario '{u_name}' (ID: {u_id}) fallo con producto ID {prod_id} - {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
     finally:
         cursor.close()

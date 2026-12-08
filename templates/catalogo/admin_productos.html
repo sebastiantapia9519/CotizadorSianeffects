@@ -48,6 +48,36 @@
         color: white;
     }
 
+    /* Precio oculto en el catálogo público */
+    .precio-admin { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 24px; }
+    .precio-admin .precio-valor { transition: opacity .2s ease; }
+    .precio-admin.oculto .precio-valor { opacity: .45; text-decoration: line-through; }
+    .badge-precio-oculto {
+        display: none;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 10px;
+        border-radius: 50px;
+        font-size: .7rem;
+        font-weight: 600;
+        background: #fff4e5;
+        color: #b26a00;
+        border: 1px solid #ffd8a8;
+    }
+    .precio-admin.oculto .badge-precio-oculto { display: inline-flex; }
+
+    .ocultar-precio-box {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 14px;
+        border-radius: 12px;
+        border: 1px solid var(--bs-border-color);
+        background: var(--bs-tertiary-bg);
+    }
+    .ocultar-precio-box .form-check-input { width: 2.6em; height: 1.35em; cursor: pointer; }
+
     /* ===================================================
        NUEVO: AJUSTES MÓVILES (Encabezado flexible)
        =================================================== */
@@ -144,6 +174,12 @@
         background-color: #334155 !important;
     }
     
+    [data-bs-theme="dark"] .badge-precio-oculto {
+        background: rgba(255, 170, 60, .12);
+        color: #fbbf24;
+        border-color: rgba(251, 191, 36, .35);
+    }
+
     [data-bs-theme="dark"] .btn-close {
         filter: invert(1) grayscale(100%) brightness(200%);
     }
@@ -215,11 +251,16 @@
                                 onchange="toggleEstado('producto', {{ prod['id'] }}, this)" {% if prod['activo']
                                 %}checked{% endif %}>
                         </div>
-                        <div class="form-check form-switch small d-flex justify-content-end gap-2 align-items-center">
+                        <div class="form-check form-switch small mb-1 d-flex justify-content-end gap-2 align-items-center">
                             <label class="small text-muted mb-0" style="cursor: pointer;" for="switch-stk-{{ prod.id }}">Stock</label>
                             <input class="form-check-input shadow-none m-0" type="checkbox" role="switch" id="switch-stk-{{ prod.id }}"
                                 onchange="toggleStock({{ prod['id'] }}, this)" {% if prod['stock']> 0 %}checked{% endif
                             %}>
+                        </div>
+                        <div class="form-check form-switch small d-flex justify-content-end gap-2 align-items-center">
+                            <label class="small text-muted mb-0" style="cursor: pointer;" for="switch-prc-{{ prod.id }}">Ocultar precio</label>
+                            <input class="form-check-input shadow-none m-0" type="checkbox" role="switch" id="switch-prc-{{ prod.id }}"
+                                onchange="toggleOcultarPrecio({{ prod['id'] }}, this)" {% if prod['ocultar_precio'] %}checked{% endif %}>
                         </div>
                     </div>
                 </div>
@@ -227,9 +268,14 @@
                 <p class="text-muted small mb-2 text-truncate-2" style="height: 40px; overflow: hidden;">{{
                     prod['descripcion'] }}</p>
 
-                {% if prod['precio'] > 0 %}
-                <div class="fw-bold text-primary">${{ "%.2f"|format(prod['precio']) }}</div>
-                {% endif %}
+                <div class="precio-admin {{ 'oculto' if prod['ocultar_precio'] }}" id="precio-admin-{{ prod.id }}">
+                    {% if prod['precio'] > 0 %}
+                    <span class="precio-valor fw-bold text-primary">${{ "%.2f"|format(prod['precio']) }}</span>
+                    {% endif %}
+                    <span class="badge-precio-oculto" title="En el catálogo público se muestra «Precio a cotizar»">
+                        <i class="fas fa-eye-slash"></i> Oculto en catálogo
+                    </span>
+                </div>
             </div>
 
             <div class="card-footer bg-white border-0 pt-0 d-flex justify-content-end gap-2 pb-3">
@@ -315,6 +361,16 @@
                         <input type="number" step="0.01" name="precio" class="form-control rounded-3 text-dark"
                             placeholder="Precio">
                         <label class="text-muted">Precio (Opcional)</label>
+                    </div>
+
+                    <div class="ocultar-precio-box">
+                        <label class="mb-0" for="ocultar_precio" style="cursor: pointer;">
+                            <span class="fw-bold text-dark d-block small"><i class="fas fa-eye-slash me-1 text-muted"></i> Ocultar precio</span>
+                            <span class="text-muted" style="font-size: .75rem;">En el catálogo público se mostrará «Precio a cotizar».</span>
+                        </label>
+                        <div class="form-check form-switch m-0">
+                            <input class="form-check-input shadow-none m-0" type="checkbox" role="switch" name="ocultar_precio" id="ocultar_precio">
+                        </div>
                     </div>
                 </div>
                 <div class="form-check form-switch mb-3 ms-4">
@@ -481,6 +537,23 @@
         });
     }
 
+    function toggleOcultarPrecio(id, checkbox) {
+        const ocultar = checkbox.checked;
+        const box = document.getElementById(`precio-admin-${id}`);
+
+        fetch('/api/catalogo/ocultar-precio', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: id, ocultar: ocultar ? 1 : 0 })
+        }).then(res => {
+            if (!res.ok) throw new Error();
+            box.classList.toggle('oculto', ocultar);
+        }).catch(() => {
+            checkbox.checked = !ocultar;
+            Swal.fire({ icon: 'error', title: 'No se pudo guardar', text: 'Intenta de nuevo en un momento.', confirmButtonColor: '#ff4757' });
+        });
+    }
+
     // --- DRAG AND DROP ---
     const dropZone = document.getElementById('dropZone');
     ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
@@ -516,6 +589,7 @@
         document.getElementById('media_type').value = prod.media_type;
 
         document.getElementById('en_stock').checked = prod.stock > 0;
+        document.getElementById('ocultar_precio').checked = !!prod.ocultar_precio;
 
         document.getElementById('uploadPrompt').classList.add('d-none');
         document.getElementById('uploadStatus').classList.remove('d-none');

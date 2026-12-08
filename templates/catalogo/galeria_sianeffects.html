@@ -479,6 +479,7 @@
         .card-price { font-family: 'Fredoka', sans-serif; font-weight: 600; font-size: 1.05rem; }
         .card-price small { font-family: 'Inter', sans-serif; font-weight: 500; font-size: 0.65rem; color: var(--muted); }
         .card-sku { font-size: 0.65rem; color: #a9a6b0; }
+        .card-price.card-price-quote { font-size: 0.85rem; color: var(--salmon-deep); }
 
         .btn-add-cart {
             width: 40px;
@@ -746,6 +747,9 @@
         .cart-thumb img { width: 100%; height: 100%; object-fit: cover; }
         .cart-name { font-weight: 600; font-size: 0.9rem; line-height: 1.25; }
         .cart-unit { font-size: 0.75rem; color: var(--muted); }
+        .cart-quote { font-size: 0.75rem; font-weight: 600; color: var(--salmon-deep); }
+        .cart-quote-note { font-size: 0.75rem; color: var(--salmon-deep); margin-bottom: 4px; }
+        .cart-quote-note[hidden] { display: none; }
 
         .qty-stepper { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; background: var(--cream); border: 1px solid var(--line); border-radius: 50px; padding: 2px; }
         .qty-stepper button { width: 26px; height: 26px; border: none; border-radius: 50%; background: #fff; color: var(--ink); font-size: .65rem; }
@@ -850,6 +854,7 @@
         .pm-title { font-size: 1.7rem; font-weight: 600; line-height: 1.15; margin-bottom: 14px; padding-right: 36px; }
         .pm-price { font-family: 'Fredoka', sans-serif; font-size: 1.7rem; font-weight: 600; color: var(--salmon-deep); }
 
+        .pm-price.pm-price-quote { font-size: 1.25rem; }
         .pm-stock { padding: 3px 12px; border-radius: 50px; font-size: 0.75rem; font-weight: 600; }
         .pm-stock.ok { background: var(--mint-soft); color: #2f8f82; }
         .pm-stock.out { background: #eeeaec; color: #77757e; }
@@ -1465,6 +1470,9 @@
                     <span class="small fw-semibold text-muted">Total estimado</span>
                     <span class="cart-total" id="cartTotal">$0.00</span>
                 </div>
+                <div class="cart-quote-note" id="cartQuoteNote" hidden>
+                    <i class="fas fa-circle-info me-1"></i>No incluye productos con precio a cotizar.
+                </div>
                 <p class="small text-muted mb-3">El precio final se confirma por WhatsApp, junto con envío y personalización.</p>
                 <button type="button" class="btn-whatsapp" id="cartSend">
                     Cotizar por WhatsApp <i class="fab fa-whatsapp"></i>
@@ -1763,11 +1771,22 @@
                 const raw = JSON.parse(localStorage.getItem(CART_KEY) || '[]');
                 return Array.isArray(raw)
                     ? raw.filter(i => i && i.id && i.titulo && Number.isFinite(+i.precio) && +i.cantidad > 0)
-                        .map(i => ({ id: String(i.id), titulo: String(i.titulo), precio: +i.precio, cantidad: Math.floor(+i.cantidad), img: i.img || '' }))
+                        .map(i => syncWithCatalog({ id: String(i.id), titulo: String(i.titulo), precio: +i.precio, oculto: !!i.oculto, cantidad: Math.floor(+i.cantidad), img: i.img || '' }))
                     : [];
             } catch (_) {
                 return [];
             }
+        }
+
+        /** Actualiza precio/ocultamiento con lo que muestra hoy el catálogo (la bolsa guardada puede ser vieja). */
+        function syncWithCatalog(item) {
+            const card = document.querySelector(`.card-producto[data-id="${CSS.escape(item.id)}"]`);
+            if (card) {
+                item.oculto = card.dataset.oculto === '1';
+                item.precio = Number(card.dataset.precio) || 0;
+            }
+            if (item.oculto) item.precio = 0;
+            return item;
         }
 
         function saveCart() {
@@ -1781,21 +1800,23 @@
             if (existing) {
                 existing.cantidad += cantidad;
             } else {
-                cart.push({ id, titulo: item.titulo, precio: Number(item.precio), cantidad, img: item.img || '' });
+                const oculto = !!item.oculto;
+                cart.push({ id, titulo: item.titulo, precio: oculto ? 0 : Number(item.precio), oculto, cantidad, img: item.img || '' });
             }
             saveCart();
             renderCart();
+            const precio = item.oculto ? 0 : Number(item.precio);
             track('add_to_cart', {
                 currency: 'MXN',
-                value: Number(item.precio) * cantidad,
-                items: [{ item_id: id, item_name: item.titulo, price: Number(item.precio), quantity: cantidad }]
+                value: precio * cantidad,
+                items: [{ item_id: id, item_name: item.titulo, price: precio, quantity: cantidad }]
             });
         }
 
         function addFromCard(btn) {
             const card = btn.closest('.card-producto');
             const d = card.dataset;
-            const item = { id: d.id, titulo: d.titulo, precio: d.precio, img: d.img };
+            const item = { id: d.id, titulo: d.titulo, precio: d.precio, oculto: d.oculto === '1', img: d.img };
             addToCart(item);
 
             const original = btn.innerHTML;
@@ -1828,11 +1849,13 @@
         function renderCart(animate = false) {
             const list = $('#cartItems');
             const totalQty = cart.reduce((acc, i) => acc + i.cantidad, 0);
-            const totalMoney = cart.reduce((acc, i) => acc + i.precio * i.cantidad, 0);
+            const totalMoney = cart.reduce((acc, i) => acc + (i.oculto ? 0 : i.precio * i.cantidad), 0);
+            const hayACotizar = cart.some(i => i.oculto);
 
             $('#cartCount').textContent = totalQty;
             $('#cartCountHeader').textContent = totalQty;
             $('#cartTotal').textContent = formatMoney(totalMoney);
+            $('#cartQuoteNote').hidden = !hayACotizar;
             $('#cartSend').disabled = cart.length === 0;
             $('#cartClear').hidden = cart.length === 0;
 
@@ -1848,7 +1871,7 @@
                     </div>
                     <div class="flex-grow-1">
                         <div class="cart-name">${escapeHtml(i.titulo)}</div>
-                        <div class="cart-unit">${formatMoney(i.precio)} c/u</div>
+                        ${i.oculto ? '<div class="cart-quote">Precio a cotizar</div>' : `<div class="cart-unit">${formatMoney(i.precio)} c/u</div>`}
                         <div class="qty-stepper">
                             <button type="button" data-cart="dec" data-id="${escapeHtml(i.id)}" aria-label="Quitar uno"><i class="fas fa-minus"></i></button>
                             <span>${i.cantidad}</span>
@@ -1857,7 +1880,7 @@
                     </div>
                     <div class="text-end d-flex flex-column justify-content-between align-items-end">
                         <button type="button" class="cart-remove" data-cart="remove" data-id="${escapeHtml(i.id)}" aria-label="Eliminar"><i class="fas fa-trash-can"></i></button>
-                        <div class="fw-bold">${formatMoney(i.precio * i.cantidad)}</div>
+                        ${i.oculto ? '' : `<div class="fw-bold">${formatMoney(i.precio * i.cantidad)}</div>`}
                     </div>
                 </div>`).join('');
         }
@@ -1890,10 +1913,15 @@
             let msg = 'Hola Sianeffects! 👋 Me interesa cotizar los siguientes productos:\n\n';
             let total = 0;
             cart.forEach(i => {
-                msg += `▪️ ${i.cantidad}x ${i.titulo}\n`;
-                total += i.cantidad * i.precio;
+                msg += `▪️ ${i.cantidad}x ${i.titulo}${i.oculto ? ' (precio a cotizar)' : ''}\n`;
+                if (!i.oculto) total += i.cantidad * i.precio;
             });
-            msg += `\n*Total estimado: ${formatMoney(total)}*\n\n¿Tienen disponibilidad?`;
+            const hayACotizar = cart.some(i => i.oculto);
+            if (cart.every(i => i.oculto)) {
+                msg += `\n¿Me pueden compartir precio y disponibilidad?`;
+            } else {
+                msg += `\n*Total estimado: ${formatMoney(total)}*${hayACotizar ? ' (sin incluir productos a cotizar)' : ''}\n\n¿Tienen disponibilidad?`;
+            }
 
             track('generate_lead', { currency: 'MXN', value: total, method: 'whatsapp_bolsa' });
 

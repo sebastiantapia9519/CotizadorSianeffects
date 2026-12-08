@@ -128,7 +128,8 @@
             current = {
                 id: d.id,
                 titulo: d.titulo,
-                precio: parseFloat(d.precio),
+                precio: d.oculto === '1' ? 0 : parseFloat(d.precio),
+                oculto: d.oculto === '1',
                 img: d.img || '',
                 sku: d.sku
             };
@@ -138,7 +139,9 @@
             document.getElementById('pmCategoria').textContent = d.categoria || 'Catálogo';
             document.getElementById('pmCategoria').hidden = !d.categoria;
             document.getElementById('pmTitle').textContent = d.titulo || 'Detalle';
-            document.getElementById('pmPrice').textContent = formatMoney(current.precio) + ' MXN';
+            const priceEl = document.getElementById('pmPrice');
+            priceEl.textContent = current.oculto ? 'Precio a cotizar' : formatMoney(current.precio) + ' MXN';
+            priceEl.classList.toggle('pm-price-quote', current.oculto);
             document.getElementById('pmDesc').textContent = d.desc || 'Sin descripción por el momento.';
             const skuEl = document.getElementById('pmSku');
             skuEl.textContent = d.sku ? 'Cód. ' + d.sku : '';

@@ -18,6 +18,7 @@
     data-src="{{ producto.media_url or '' }}"
     data-tipo="{{ tipo }}"
     data-precio="{{ '%.2f'|format(producto.precio) }}"
+    data-oculto="{{ 1 if producto.ocultar_precio else 0 }}"
     data-sku="{{ producto.sku or '' }}"
     data-stock="{{ 1 if producto.stock else 0 }}"
     data-categoria="{{ producto.categoria_nombre or '' }}"
@@ -70,7 +71,11 @@
 
         <div class="d-flex justify-content-between align-items-center mt-auto pt-3">
             <div>
+                {% if producto.ocultar_precio %}
+                <div class="card-price card-price-quote">Precio a cotizar</div>
+                {% else %}
                 <div class="card-price">${{ "%.2f"|format(producto.precio) }} <small>MXN</small></div>
+                {% endif %}
                 <div class="card-sku">{{ producto.sku }}</div>
             </div>
 

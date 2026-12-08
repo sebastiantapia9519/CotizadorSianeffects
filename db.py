@@ -1136,10 +1136,12 @@ def init_db():
         stock BOOLEAN DEFAULT TRUE,
         orden INTEGER DEFAULT 0,
         activo BOOLEAN DEFAULT TRUE,
+        ocultar_precio BOOLEAN DEFAULT FALSE,  -- TRUE: el catálogo público muestra "Precio a cotizar"
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (categoria_id) REFERENCES categorias (id) ON DELETE CASCADE
     )
     """)
+    cursor.execute("ALTER TABLE catalogo_productos ADD COLUMN IF NOT EXISTS ocultar_precio BOOLEAN DEFAULT FALSE")
     print("  ✓ Tabla: catalogo_productos")
     
     cursor.execute("""
