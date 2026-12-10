@@ -1494,53 +1494,88 @@
             return;
         }
 
-        // --- LA NUEVA MAGIA ---
-        // En lugar de alterar los precios unitarios de cada producto,
-        // simplemente forzamos el total en la UI.
+        // --- AJUSTE DE TOTAL REPARTIDO EN LOS PRODUCTOS ---
+        // El total final se redondea hacia arriba a pesos completos, así que el objetivo también.
+        const objetivo = Math.ceil(nuevoTotal);
 
-        // 1. Calculamos cuánto dinero de diferencia hay entre lo que el sistema calculó
-        // y lo que tú quieres cobrar.
-        const diferencia = nuevoTotal - totalOriginal;
+        const descPct = parseFloat(document.getElementById('inputDescuento').value) || 0;
+        const taxOn = document.getElementById('taxSwitch').checked;
+        const taxPct = taxOn ? (parseFloat(document.getElementById('taxPercent').value) || 0) : 0;
+        const envio = typeof costoEnvio !== 'undefined' ? costoEnvio : 0;
 
-        // 2. Si la diferencia es negativa (quieres cobrar menos), aumentamos el descuento.
-        // Si la diferencia es positiva (quieres cobrar más, como un redondeo hacia arriba),
-        // reducimos el descuento.
+        // Misma fórmula que calcularTotal(), a partir de un subtotal de productos dado
+        const totalDesdeSubtotal = (sub) => {
+            const base = sub - sub * (descPct / 100) + envio;
+            return Math.ceil(Math.round((base + base * (taxPct / 100)) * 100) / 100);
+        };
 
-        // Primero, calculamos cuál era el descuento en dinero que ya tenías
-        let subtotalActualCarrito = 0;
-        carrito.forEach(i => subtotalActualCarrito += (i.precio_unitario * i.cantidad));
+        // Solo se reparten los productos que se cobran (las cortesías se quedan en $0)
+        const cobrables = carrito.filter(i => !i.es_cortesia && i.subtotal > 0);
+        const subtotalCobrable = cobrables.reduce((s, i) => s + i.subtotal, 0);
+        const subtotalCortesias = carrito.reduce((s, i) => s + (cobrables.includes(i) ? 0 : i.subtotal), 0);
 
-        const descPctActual = parseFloat(document.getElementById('inputDescuento').value) || 0;
-        let descuentoDineroActual = subtotalActualCarrito * (descPctActual / 100);
+        const avisar = (texto) => Swal.fire({ icon: 'warning', title: 'No se puede ajustar', text: texto, borderRadius: '15px' });
 
-        const taxSwitch = document.getElementById('taxSwitch').checked;
-        const taxPct = taxSwitch ? (parseFloat(document.getElementById('taxPercent').value) || 0) : 0;
-        const factorTax = 1 + (taxPct / 100);
-
-        // Ajustamos el descuento en dinero. Si hay impuestos, el cambio en descuento
-        // impacta el total multiplicado por el IVA, por eso se divide entre factorTax.
-        let nuevoDescuentoDinero = descuentoDineroActual - (diferencia / factorTax);
-
-        // Convertimos ese nuevo dinero de descuento a porcentaje para el slider
-        // (Asegurándonos de no dividir entre cero)
-        let nuevoDescPct = 0;
-        if (subtotalActualCarrito > 0) {
-            nuevoDescPct = (nuevoDescuentoDinero / subtotalActualCarrito) * 100;
+        if (cobrables.length === 0) {
+            calcularTotal();
+            return avisar('No hay productos con precio para repartir el total (todo es cortesía).');
+        }
+        if (descPct >= 100) {
+            calcularTotal();
+            return avisar('El descuento está en 100%. Bájalo para poder ajustar el total.');
         }
 
-        // Nos aseguramos de que el porcentaje sea válido (entre 0 y 100)
-        nuevoDescPct = Math.max(0, Math.min(100, nuevoDescPct));
+        // Subtotal de productos que se necesita para llegar al objetivo (antes de descuento, envío e IVA)
+        const subtotalNecesario = (objetivo / (1 + taxPct / 100) - envio) / (1 - descPct / 100) - subtotalCortesias;
+        if (subtotalNecesario <= 0) {
+            calcularTotal();
+            return avisar('El total que escribiste no alcanza ni para cubrir el envío.');
+        }
 
-        // Actualizamos los controles visuales con el nuevo porcentaje exacto
-        document.getElementById('inputDescuento').value = nuevoDescPct.toFixed(4); // Usamos 4 decimales para mayor precisión
-        document.getElementById('sliderDescuento').value = nuevoDescPct;
+        // Repartimos proporcionalmente: cada precio unitario se escala por el mismo factor.
+        // Se redondea hacia abajo a centavos para no pasarnos del objetivo.
+        const factor = subtotalNecesario / subtotalCobrable;
+        const respaldo = cobrables.map(i => ({ item: i, precio: i.precio_unitario, subtotal: i.subtotal }));
+        cobrables.forEach(i => {
+            i.precio_unitario = Math.floor((i.subtotal * factor / i.cantidad) * 100) / 100;
+            i.subtotal = Math.round(i.precio_unitario * i.cantidad * 100) / 100;
+        });
 
-        // Volvemos a calcular todo para que la UI se actualice limpiamente
-        calcularTotal();
+        // Cerramos la diferencia por centavos sumando al producto con menor cantidad
+        const subtotalActual = () => carrito.reduce((s, i) => s + i.subtotal, 0);
+        const porCantidad = [...cobrables].sort((a, b) => a.cantidad - b.cantidad);
+        let intentos = 0;
+        while (totalDesdeSubtotal(subtotalActual()) < objetivo && intentos < 10000) {
+            const i = porCantidad[0];
+            i.precio_unitario = Math.round((i.precio_unitario + 0.01) * 100) / 100;
+            i.subtotal = Math.round(i.precio_unitario * i.cantidad * 100) / 100;
+            intentos++;
+        }
+
+        if (totalDesdeSubtotal(subtotalActual()) !== objetivo) {
+            // No se pudo cuadrar exacto (p.ej. cantidades grandes): revertimos
+            respaldo.forEach(r => { r.item.precio_unitario = r.precio; r.item.subtotal = r.subtotal; });
+            renderizarCarrito();
+            return avisar('No fue posible cuadrar exactamente ese total con las cantidades actuales.');
+        }
+
+        // Volvemos a dibujar el carrito y recalcular descuento, IVA y total
+        renderizarCarrito();
+
+        const bajoCosto = cobrables.filter(i => i.precio_unitario < i.costo_unitario);
+        if (bajoCosto.length > 0) {
+            Swal.fire({
+                icon: 'warning', title: 'Total ajustado a ' + formatMoney(objetivo),
+                html: 'Ojo: estos productos quedaron por debajo de su costo:<br><b>' +
+                    bajoCosto.map(i => i.concepto).join(', ') + '</b>',
+                borderRadius: '15px'
+            });
+            return;
+        }
 
         Swal.fire({
             toast: true, position: 'top-end', icon: 'success',
-            title: '¡Total ajustado a ' + formatMoney(nuevoTotal) + '!', showConfirmButton: false, timer: 1500
+            title: '¡Total ajustado a ' + formatMoney(objetivo) + '!', showConfirmButton: false, timer: 1500
         });
     }
 
