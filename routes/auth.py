@@ -911,6 +911,7 @@ def registro():
 
         # Guardamos el email en sesión para usarlo en la pantalla de verificación
         session['email_por_verificar'] = email
+        session['gtm_sign_up'] = True  # la pantalla de verificación avisa a GA4 (evento sign_up)
         flash('Te enviamos un código de verificación a tu correo.', 'info')
 
         # Seteamos cookie anti-abuso en el navegador del usuario (dura 1 año)
@@ -1387,7 +1388,8 @@ def verificar_email():
             cursor.close()
             conn.close()
 
-    return render_template('verificar_email.html', email=email)
+    sign_up = request.method == 'GET' and session.pop('gtm_sign_up', False)
+    return render_template('verificar_email.html', email=email, sign_up=sign_up)
 
 
 # =============================================================================
